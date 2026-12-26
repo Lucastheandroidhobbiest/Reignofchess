@@ -406,4 +406,146 @@ object MeshBuilder {
         addBox(0f, 1.06f, 0f, 0.20f, 0.12f, 0.40f)
         addBox(0.36f, 1.06f, 0f, 0.18f, 0.12f, 0.40f)
     }.build()
+
+    // === CLASSIC REGULAR STAUNTON CHESS PIECES (for defeated pieces set to the side) ===
+
+    fun createClassicPawnMesh(): GlMesh = MeshAccumulator().apply {
+        addLathe(
+            listOf(
+                0.00f to 0.00f,
+                0.22f to 0.00f,
+                0.22f to 0.06f,
+                0.18f to 0.10f,
+                0.16f to 0.14f,
+                0.11f to 0.22f,
+                0.075f to 0.44f,
+                0.125f to 0.47f,
+                0.125f to 0.51f,
+                0.075f to 0.53f,
+                0.00f to 0.54f
+            ),
+            segments = 16
+        )
+        addSphere(0f, 0.62f, 0f, 0.115f, rings = 8, sectors = 14)
+    }.build()
+
+    fun createClassicRookMesh(): GlMesh = MeshAccumulator().apply {
+        addLathe(
+            listOf(
+                0.00f to 0.00f,
+                0.24f to 0.00f,
+                0.24f to 0.07f,
+                0.19f to 0.12f,
+                0.15f to 0.20f,
+                0.13f to 0.54f,
+                0.185f to 0.60f,
+                0.195f to 0.72f,
+                0.14f to 0.72f,
+                0.14f to 0.66f,
+                0.00f to 0.66f
+            ),
+            segments = 16
+        )
+        for (i in 0 until 6) {
+            val a = (2.0 * PI * i / 6.0).toFloat()
+            addBox(cos(a) * 0.162f, 0.765f, sin(a) * 0.162f, 0.062f, 0.09f, 0.062f)
+        }
+    }.build()
+
+    fun createClassicKnightMesh(): GlMesh = MeshAccumulator().apply {
+        // Classic turned base & pedestal
+        addLathe(
+            listOf(
+                0.00f to 0.00f,
+                0.24f to 0.00f,
+                0.24f to 0.07f,
+                0.19f to 0.12f,
+                0.16f to 0.19f,
+                0.13f to 0.24f,
+                0.00f to 0.24f
+            ),
+            segments = 16
+        )
+        // Sculpted Staunton horse-head bust facing -Z
+        addBox(0f, 0.36f, 0.02f, 0.16f, 0.26f, 0.22f)
+        addBox(0f, 0.54f, 0.04f, 0.14f, 0.22f, 0.20f)
+        // Arched mane crest
+        addBox(0f, 0.52f, 0.14f, 0.065f, 0.34f, 0.08f)
+        // Horse head & forward snout (-Z)
+        addBox(0f, 0.68f, -0.04f, 0.135f, 0.16f, 0.24f)
+        addBox(0f, 0.60f, -0.17f, 0.105f, 0.11f, 0.14f)
+        // Two pointed knight ears
+        addPyramid(-0.045f, 0.76f, 0.01f, 0.048f, 0.10f, 0.055f)
+        addPyramid(0.045f, 0.76f, 0.01f, 0.048f, 0.10f, 0.055f)
+    }.build()
+
+    fun createClassicBishopMesh(): GlMesh = MeshAccumulator().apply {
+        addLathe(
+            listOf(
+                0.00f to 0.00f,
+                0.24f to 0.00f,
+                0.24f to 0.07f,
+                0.19f to 0.12f,
+                0.15f to 0.19f,
+                0.10f to 0.48f,
+                0.15f to 0.52f,
+                0.15f to 0.56f,
+                0.105f to 0.58f,
+                0.15f to 0.68f,
+                0.135f to 0.77f,
+                0.07f to 0.85f,
+                0.00f to 0.89f
+            ),
+            segments = 16
+        )
+        addSphere(0f, 0.925f, 0f, 0.042f, rings = 6, sectors = 10)
+    }.build()
+
+    fun createClassicQueenMesh(): GlMesh = MeshAccumulator().apply {
+        addLathe(
+            listOf(
+                0.00f to 0.00f,
+                0.25f to 0.00f,
+                0.25f to 0.08f,
+                0.20f to 0.13f,
+                0.155f to 0.22f,
+                0.105f to 0.56f,
+                0.165f to 0.62f,
+                0.165f to 0.67f,
+                0.12f to 0.70f,
+                0.185f to 0.86f,
+                0.14f to 0.89f,
+                0.00f to 0.88f
+            ),
+            segments = 16
+        )
+        for (i in 0 until 6) {
+            val a = (2.0 * PI * i / 6.0).toFloat()
+            addPyramid(cos(a) * 0.145f, 0.87f, sin(a) * 0.145f, 0.055f, 0.11f, 0.055f)
+        }
+        addSphere(0f, 0.96f, 0f, 0.052f, rings = 6, sectors = 10)
+    }.build()
+
+    fun createClassicKingMesh(): GlMesh = MeshAccumulator().apply {
+        addLathe(
+            listOf(
+                0.00f to 0.00f,
+                0.26f to 0.00f,
+                0.26f to 0.08f,
+                0.21f to 0.14f,
+                0.16f to 0.24f,
+                0.11f to 0.62f,
+                0.175f to 0.68f,
+                0.175f to 0.73f,
+                0.13f to 0.76f,
+                0.19f to 0.92f,
+                0.15f to 0.98f,
+                0.00f to 1.01f
+            ),
+            segments = 16
+        )
+        // Classic cross atop the King
+        addBox(0f, 1.11f, 0f, 0.045f, 0.20f, 0.045f)
+        addBox(0f, 1.14f, 0f, 0.14f, 0.045f, 0.045f)
+    }.build()
 }

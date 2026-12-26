@@ -14,10 +14,13 @@ import kotlin.math.tanh
 /**
  * Sound & music engine for Reign of Chess.
  *
- * Ready for custom epic crossing music:
- * Drop any MP3/WAV/OGG track at `app/src/main/res/raw/crossing_march.(mp3|wav|ogg)` and
- * this engine will automatically play it whenever pieces cross the board!
- * Until a custom file is added, it plays the built-in procedural royal soundtrack & SFX.
+ * Custom track hooks (drop MP3/WAV/OGG into `app/src/main/res/raw/`):
+ * - `piece_track` (or legacy `crossing_march`): plays automatically while a piece marches across the board.
+ * - `combat_track`: plays automatically when Combat Mode cuts to the weapon duel.
+ *
+ * When custom files are present, their durations are exposed via [pieceTrackDurationMs] and
+ * [combatTrackDurationMs] so the 3D walk and combat cinematics can adapt to your soundtrack.
+ * Until custom files are added, the engine plays the built-in procedural royal soundtrack & SFX.
  */
 class EpicSoundEngine(context: Context? = null) {
 
@@ -27,71 +30,128 @@ class EpicSoundEngine(context: Context? = null) {
     @Volatile private var paused = false
     @Volatile private var muted = false
     @Volatile private var marchTargetIntensity = 0f
+    @Volatile private var combatTargetIntensity = 0f
 
     @Volatile private var pendingSfxType = SFX_NONE
     @Volatile private var sfxTriggerCounter = 0
 
     private var workerThread: Thread? = null
-    private var customCrossingPlayer: MediaPlayer? = null
-    @Volatile private var hasCustomCrossingTrack = false
+
+    private var pieceTrackPlayer: MediaPlayer? = null
+    private var combatTrackPlayer: MediaPlayer? = null
+
+    @Volatile private var hasPieceTrack = false
+    @Volatile private var hasCombatTrack = false
+
+    @Volatile var pieceTrackDurationMs: Long? = null
+        private set
+
+    @Volatile var combatTrackDurationMs: Long? = null
+        private set
 
     init {
-        initCustomCrossingTrackIfPresent()
+        initCustomTracksIfPresent()
     }
 
     @SuppressLint("DiscouragedApi")
-    private fun initCustomCrossingTrackIfPresent() {
+    private fun initCustomTracksIfPresent() {
         val ctx = appContext ?: return
-        val resId = ctx.resources.getIdentifier("crossing_march", "raw", ctx.packageName)
-        if (resId == 0) return
-        try {
-            customCrossingPlayer = MediaPlayer.create(ctx, resId)?.apply {
-                isLooping = true
-                setVolume(0.95f, 0.95f)
+
+        // Prefer `res/raw/piece_track`, falling back to `res/raw/crossing_march` for backwards compatibility
+        val pieceResId = ctx.resources.getIdentifier("piece_track", "raw", ctx.packageName)
+            .takeIf { it != 0 }
+            ?: ctx.resources.getIdentifier("crossing_march", "raw", ctx.packageName)
+
+        if (pieceResId != 0) {
+            try {
+                pieceTrackPlayer = MediaPlayer.create(ctx, pieceResId)?.apply {
+                    isLooping = true
+                    setVolume(0.95f, 0.95f)
+                    val dur = duration.toLong()
+                    if (dur > 0L) {
+                        pieceTrackDurationMs = dur
+                    }
+                }
+                hasPieceTrack = pieceTrackPlayer != null
+            } catch (_: Throwable) {
+                hasPieceTrack = false
             }
-            hasCustomCrossingTrack = customCrossingPlayer != null
-        } catch (_: Throwable) {
-            hasCustomCrossingTrack = false
+        }
+
+        val combatResId = ctx.resources.getIdentifier("combat_track", "raw", ctx.packageName)
+        if (combatResId != 0) {
+            try {
+                combatTrackPlayer = MediaPlayer.create(ctx, combatResId)?.apply {
+                    isLooping = true
+                    setVolume(0.98f, 0.98f)
+                    val dur = duration.toLong()
+                    if (dur > 0L) {
+                        combatTrackDurationMs = dur
+                    }
+                }
+                hasCombatTrack = combatTrackPlayer != null
+            } catch (_: Throwable) {
+                hasCombatTrack = false
+            }
         }
     }
 
     fun setMuted(isMuted: Boolean) {
         muted = isMuted
         if (isMuted) {
-            pauseCustomCrossingPlayer()
-        } else if (marchTargetIntensity > 0.5f && !paused) {
-            playCustomCrossingPlayer()
+            pausePlayer(pieceTrackPlayer)
+            pausePlayer(combatTrackPlayer)
+        } else if (!paused) {
+            if (combatTargetIntensity > 0.5f && hasCombatTrack) {
+                playPlayer(combatTrackPlayer, restart = false)
+            } else if (marchTargetIntensity > 0.5f && hasPieceTrack) {
+                playPlayer(pieceTrackPlayer, restart = false)
+            }
         }
     }
 
     fun setMarchActive(active: Boolean) {
         marchTargetIntensity = if (active) 1f else 0f
-        if (hasCustomCrossingTrack) {
-            if (active && !muted && !paused) {
-                playCustomCrossingPlayer()
+        if (hasPieceTrack) {
+            if (active && combatTargetIntensity < 0.5f && !muted && !paused) {
+                playPlayer(pieceTrackPlayer, restart = true)
             } else {
-                pauseCustomCrossingPlayer()
+                pausePlayer(pieceTrackPlayer)
             }
         }
     }
 
-    private fun playCustomCrossingPlayer() {
+    fun setCombatMusicActive(active: Boolean) {
+        combatTargetIntensity = if (active) 1f else 0f
+        if (active) {
+            pausePlayer(pieceTrackPlayer)
+            if (hasCombatTrack && !muted && !paused) {
+                playPlayer(combatTrackPlayer, restart = true)
+            }
+        } else {
+            pausePlayer(combatTrackPlayer)
+        }
+    }
+
+    private fun playPlayer(player: MediaPlayer?, restart: Boolean) {
         try {
-            val player = customCrossingPlayer ?: return
-            if (!player.isPlaying) {
-                player.seekTo(0)
-                player.start()
+            val mp = player ?: return
+            if (restart) {
+                mp.seekTo(0)
+            }
+            if (!mp.isPlaying) {
+                mp.start()
             }
         } catch (_: Throwable) {
             // Ignore playback state races
         }
     }
 
-    private fun pauseCustomCrossingPlayer() {
+    private fun pausePlayer(player: MediaPlayer?) {
         try {
-            val player = customCrossingPlayer ?: return
-            if (player.isPlaying) {
-                player.pause()
+            val mp = player ?: return
+            if (mp.isPlaying) {
+                mp.pause()
             }
         } catch (_: Throwable) {
             // Ignore playback state races
@@ -133,13 +193,18 @@ class EpicSoundEngine(context: Context? = null) {
 
     fun pause() {
         paused = true
-        pauseCustomCrossingPlayer()
+        pausePlayer(pieceTrackPlayer)
+        pausePlayer(combatTrackPlayer)
     }
 
     fun resume() {
         paused = false
-        if (hasCustomCrossingTrack && marchTargetIntensity > 0.5f && !muted) {
-            playCustomCrossingPlayer()
+        if (!muted) {
+            if (hasCombatTrack && combatTargetIntensity > 0.5f) {
+                playPlayer(combatTrackPlayer, restart = false)
+            } else if (hasPieceTrack && marchTargetIntensity > 0.5f) {
+                playPlayer(pieceTrackPlayer, restart = false)
+            }
         }
     }
 
@@ -148,11 +213,17 @@ class EpicSoundEngine(context: Context? = null) {
         workerThread?.interrupt()
         workerThread = null
         try {
-            customCrossingPlayer?.release()
+            pieceTrackPlayer?.release()
         } catch (_: Throwable) {
             // Ignore teardown errors
         }
-        customCrossingPlayer = null
+        try {
+            combatTrackPlayer?.release()
+        } catch (_: Throwable) {
+            // Ignore teardown errors
+        }
+        pieceTrackPlayer = null
+        combatTrackPlayer = null
     }
 
     private fun audioLoop() {
@@ -189,6 +260,7 @@ class EpicSoundEngine(context: Context? = null) {
         val pcm = ShortArray(chunkSamples)
         var sampleIndex = 0L
         var marchIntensity = 0f
+        var combatIntensity = 0f
         var lastSfxCounter = 0
         var activeSfx = SFX_NONE
         var sfxAgeSec = 10f
@@ -225,14 +297,16 @@ class EpicSoundEngine(context: Context? = null) {
                 }
 
                 val targetMarch = marchTargetIntensity
+                val targetCombat = combatTargetIntensity
                 val isMuted = muted
 
                 for (i in 0 until chunkSamples) {
                     val t = sampleIndex * invSr
                     sampleIndex++
 
-                    // Smoothly swell music intensity during confirmed piece marches
+                    // Smoothly swell music intensity during confirmed piece marches & combat duels
                     marchIntensity += (targetMarch - marchIntensity) * 0.00045f
+                    combatIntensity += (targetCombat - combatIntensity) * 0.00085f
 
                     if (isMuted) {
                         pcm[i] = 0
@@ -247,16 +321,17 @@ class EpicSoundEngine(context: Context? = null) {
                     val barFrac = totalBars - totalBars.toInt()
                     val chord = chords[chordIdx]
 
-                    // 1. Warm cello/string ensemble pad (fundamental + gentle 2nd harmonic)
+                    // 1. Warm cello/string ensemble pad
                     val bassFreq = chord[0] * 0.5f
+                    val actionBoost = maxOf(marchIntensity, combatIntensity)
                     val pad = (
                         sin(twoPi * bassFreq * t) * 0.34f +
                         sin(twoPi * chord[0] * t) * 0.22f +
                         sin(twoPi * chord[1] * t) * 0.16f +
                         sin(twoPi * chord[3] * t) * 0.12f
-                    ) * (0.28f + 0.22f * marchIntensity)
+                    ) * (0.28f + 0.22f * actionBoost)
 
-                    // 2. Plucked royal harp arpeggio (6 notes per bar)
+                    // 2. Plucked royal harp arpeggio
                     val arpSteps = 6
                     val arpPos = barFrac * arpSteps
                     val arpIdx = arpPos.toInt().coerceIn(0, arpSteps - 1)
@@ -268,28 +343,43 @@ class EpicSoundEngine(context: Context? = null) {
                         0.35f * sin(twoPi * harpNote * 2f * t)
                     ) * harpEnv * (0.14f + 0.08f * marchIntensity)
 
-                    // 3. Epic brass horn & marching timpani drum during confirmed moves
-                    //    (automatically bypassed & background ducked once custom res/raw/crossing_march is added!)
-                    val customDuck = if (hasCustomCrossingTrack) (1f - marchIntensity * 0.90f) else 1f
-                    var epicMarch = 0f
-                    if (!hasCustomCrossingTrack && marchIntensity > 0.02f) {
-                        // Heroic brass fifth & octave swell (softly saturated harmonics)
+                    // Duck procedural background whenever a custom raw track is actively playing
+                    val customActive = (hasPieceTrack && marchIntensity > 0.05f && combatIntensity < 0.5f) ||
+                        (hasCombatTrack && combatIntensity > 0.05f)
+                    val customDuck = if (customActive) (1f - actionBoost * 0.90f) else 1f
+
+                    // 3. Epic brass & timpani swell during walk / combat (when custom tracks are not present)
+                    var epicScore = 0f
+                    if (!hasPieceTrack && marchIntensity > 0.02f) {
                         val brassRaw =
                             sin(twoPi * chord[2] * t) * 0.55f +
                             sin(twoPi * chord[4] * t) * 0.45f +
                             sin(twoPi * chord[2] * 2f * t) * 0.28f
                         val brass = tanh(brassRaw * 1.4f) * 0.24f * marchIntensity
 
-                        // Deep orchestral timpani beat every 0.4s
                         val beatT = t % 0.40f
                         val timpaniFreq = 78f + 42f * exp(-beatT * 18f)
                         val timpaniEnv = exp(-beatT * 9.5f)
                         val timpani = sin(twoPi * timpaniFreq * beatT) * timpaniEnv * 0.32f * marchIntensity
 
-                        epicMarch = brass + timpani
+                        epicScore += brass + timpani
+                    }
+                    if (!hasCombatTrack && combatIntensity > 0.02f) {
+                        // Faster tense war-drums & fierce horn fifths for Combat Mode!
+                        val warBeatT = t % 0.24f
+                        val warDrumFreq = 92f + 56f * exp(-warBeatT * 22f)
+                        val warDrumEnv = exp(-warBeatT * 12f)
+                        val warDrum = sin(twoPi * warDrumFreq * warBeatT) * warDrumEnv * 0.38f * combatIntensity
+
+                        val hornRaw =
+                            sin(twoPi * chord[1] * t) * 0.55f +
+                            sin(twoPi * chord[2] * 1.5f * t) * 0.45f
+                        val warHorn = tanh(hornRaw * 1.6f) * 0.26f * combatIntensity
+
+                        epicScore += warDrum + warHorn
                     }
 
-                    // 4. Short clean sound effects
+                    // 4. Crisp sound effects
                     var sfx = 0f
                     if (activeSfx != SFX_NONE && sfxAgeSec < 0.85f) {
                         sfx = when (activeSfx) {
@@ -304,7 +394,7 @@ class EpicSoundEngine(context: Context? = null) {
                             SFX_CAPTURE -> {
                                 val env = exp(-sfxAgeSec * 7.5f)
                                 val thudFreq = 110f * exp(-sfxAgeSec * 6f) + 55f
-                                (sin(twoPi * thudFreq * sfxAgeSec) + 0.4f * sin(twoPi * 311f * sfxAgeSec)) * env * 0.28f
+                                (sin(twoPi * thudFreq * sfxAgeSec) + 0.45f * sin(twoPi * 311f * sfxAgeSec)) * env * 0.30f
                             }
                             SFX_VICTORY -> {
                                 val step = (sfxAgeSec / 0.18f).toInt().coerceIn(0, 3)
@@ -322,7 +412,7 @@ class EpicSoundEngine(context: Context? = null) {
                         sfxAgeSec += invSr
                     }
 
-                    val mixed = tanh(((pad + harp) * customDuck + epicMarch + sfx) * 1.1f) * 0.58f
+                    val mixed = tanh(((pad + harp) * customDuck + epicScore + sfx) * 1.1f) * 0.58f
                     pcm[i] = (mixed * 32767f).toInt().coerceIn(-32767, 32767).toShort()
                 }
 

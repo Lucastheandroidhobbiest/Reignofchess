@@ -105,8 +105,13 @@ class ChessGameController(
 
     val kingChessSubtitle: String
         get() {
-            if (activeAnimation != null) {
-                return "Make way, everyone! Step aside to the music..."
+            val anim = activeAnimation
+            if (anim != null) {
+                return if (anim.isCaptureDuel) {
+                    "Weapons drawn! Watch the clash for the square!"
+                } else {
+                    "Make way, everyone! Step aside to the music..."
+                }
             }
             if (isAiThinking) {
                 return "Oh dear... the black kingdom is plotting its next step..."
@@ -163,6 +168,8 @@ class ChessGameController(
 
         return Chess3DSnapshot(
             pieces = boardState.pieces,
+            capturedByWhite = boardState.capturedByWhite,
+            capturedByBlack = boardState.capturedByBlack,
             activeTurn = boardState.activeTurn,
             selectedSquare = selectedSquare,
             legalTargets = legalMovesForSelected.map { it.to }.toSet(),
@@ -192,6 +199,7 @@ class ChessGameController(
         animationJob?.cancel()
         aiJob?.cancel()
         soundEngine.setMarchActive(false)
+        soundEngine.setCombatMusicActive(false)
         gameMode = mode
         aiDifficulty = difficulty
         boardState = ChessEngine.createInitialState()
@@ -298,26 +306,64 @@ class ChessGameController(
 
     private fun executeAnimatedMove(move: ChessMove) {
         val piece = boardState.pieceAt(move.from) ?: return
+        val commandingKingSquare = boardState.findKing(piece.color)
         val capturedSquare = if (move.isEnPassant) Square(move.from.row, move.to.col) else move.to
         val capturedPiece = boardState.pieceAt(capturedSquare)
         val path = ChessEngine.getPathSquares(move.from, move.to, piece.type)
 
-        // Shorter, snappy transition in 2D; grander cinematic walk in 3D!
-        val durationMs = if (viewMode == ViewMode.MODE_3D) {
-            val dist = path.size.coerceAtLeast(1)
-            (1150L + dist * 165L).coerceAtMost(2150L)
+        val is3D = viewMode == ViewMode.MODE_3D
+        val is3DCapture = is3D && capturedPiece != null
+        val isKingMoving = piece.type == PieceType.KING
+        val dist = path.size.coerceAtLeast(1)
+
+        val kingCommandDurationMs: Long
+        val bowDurationMs: Long
+        val walkDurationMs: Long
+        val combatDurationMs: Long
+        val sidelineDurationMs: Long
+
+        if (is3D) {
+            kingCommandDurationMs = if (commandingKingSquare != null) {
+                if (isKingMoving) 760L else 1200L
+            } else {
+                0L
+            }
+            bowDurationMs = if (commandingKingSquare != null && !isKingMoving) 950L else 0L
+
+            val customWalkMs = soundEngine.pieceTrackDurationMs?.coerceIn(1800L, 60_000L)
+            walkDurationMs = customWalkMs ?: if (is3DCapture) {
+                (850L + dist * 135L).coerceAtMost(1550L)
+            } else {
+                (1150L + dist * 165L).coerceAtMost(2150L)
+            }
+
+            val customCombatMs = soundEngine.combatTrackDurationMs?.coerceIn(2200L, 60_000L)
+            combatDurationMs = if (is3DCapture) customCombatMs ?: 2250L else 0L
+            sidelineDurationMs = if (is3DCapture) 1450L else 0L
         } else {
-            520L
+            kingCommandDurationMs = 0L
+            bowDurationMs = 0L
+            walkDurationMs = 520L
+            combatDurationMs = 0L
+            sidelineDurationMs = 0L
         }
+
+        val durationMs = kingCommandDurationMs + bowDurationMs + walkDurationMs + combatDurationMs + sidelineDurationMs
 
         val anim = PieceWalkAnimation(
             move = move,
             piece = piece,
+            commandingKingSquare = commandingKingSquare,
             capturedPiece = capturedPiece,
             capturedSquare = if (capturedPiece != null) capturedSquare else null,
             pathSquares = path,
             startTimeMs = SystemClock.uptimeMillis(),
-            durationMs = durationMs
+            durationMs = durationMs,
+            kingCommandDurationMs = kingCommandDurationMs,
+            bowDurationMs = bowDurationMs,
+            walkDurationMs = walkDurationMs,
+            combatDurationMs = combatDurationMs,
+            sidelineDurationMs = sidelineDurationMs
         )
 
         selectedSquare = null
@@ -326,12 +372,34 @@ class ChessGameController(
         activeAnimation = anim
 
         soundEngine.playConfirmFanfare()
-        soundEngine.setMarchActive(true)
 
         animationJob?.cancel()
         animationJob = scope.launch {
-            delay(durationMs)
-            soundEngine.setMarchActive(false)
+            val preWalkMs = kingCommandDurationMs + bowDurationMs
+            if (preWalkMs > 0L) {
+                delay(preWalkMs)
+            }
+            soundEngine.setMarchActive(true)
+
+            if (is3DCapture) {
+                delay(walkDurationMs)
+                soundEngine.setMarchActive(false)
+                soundEngine.setCombatMusicActive(true)
+
+                val impactOffsetMs = (combatDurationMs * 0.74f).toLong()
+                delay(impactOffsetMs)
+                soundEngine.playCaptureClash()
+
+                val remainingCombatMs = (combatDurationMs - impactOffsetMs).coerceAtLeast(0L)
+                if (remainingCombatMs > 0L) {
+                    delay(remainingCombatMs)
+                }
+                soundEngine.setCombatMusicActive(false)
+                delay(sidelineDurationMs)
+            } else {
+                delay(walkDurationMs)
+                soundEngine.setMarchActive(false)
+            }
 
             history.addLast(boardState)
             val updated = ChessEngine.applyMove(boardState, move)
@@ -341,7 +409,7 @@ class ChessGameController(
             when {
                 updated.status == GameStatus.CHECKMATE_WHITE_WINS ||
                 updated.status == GameStatus.CHECKMATE_BLACK_WINS -> soundEngine.playVictoryFanfare()
-                capturedPiece != null -> soundEngine.playCaptureClash()
+                capturedPiece != null && !is3DCapture -> soundEngine.playCaptureClash()
             }
 
             if (!updated.isGameOver && gameMode == GameMode.VS_AI && updated.activeTurn == PieceColor.BLACK) {
