@@ -5,6 +5,12 @@ import com.lucastestlab.reignofchess.engine.ChessPiece
 import com.lucastestlab.reignofchess.engine.PieceColor
 import com.lucastestlab.reignofchess.engine.Square
 
+enum class CameraSceneMode {
+    HOME_SHOWCASE,
+    GAMEPLAY,
+    CREDITS_PANORAMA
+}
+
 data class PieceWalkAnimation(
     val move: ChessMove,
     val piece: ChessPiece,
@@ -17,11 +23,12 @@ data class PieceWalkAnimation(
     val kingCommandDurationMs: Long = 0L,
     val bowDurationMs: Long = 0L,
     val walkDurationMs: Long = durationMs,
+    val settleDurationMs: Long = 0L,
     val combatDurationMs: Long = 0L,
     val sidelineDurationMs: Long = 0L
 ) {
     val hasKingCommand: Boolean
-        get() = commandingKingSquare != null && kingCommandDurationMs > 0L
+        get() = (commandingKingSquare != null) && (kingCommandDurationMs > 0L)
 
     val hasBowPhase: Boolean
         get() = bowDurationMs > 0L
@@ -32,8 +39,11 @@ data class PieceWalkAnimation(
     val walkStartMs: Long
         get() = kingCommandDurationMs + bowDurationMs
 
-    val combatStartMs: Long
+    val walkEndMs: Long
         get() = walkStartMs + walkDurationMs
+
+    val combatStartMs: Long
+        get() = walkEndMs
 
     val sidelineStartMs: Long
         get() = combatStartMs + combatDurationMs
@@ -50,6 +60,7 @@ data class Chess3DSnapshot(
     val capturedByWhite: List<ChessPiece> = emptyList(),
     val capturedByBlack: List<ChessPiece> = emptyList(),
     val activeTurn: PieceColor = PieceColor.WHITE,
+    val playerColor: PieceColor = PieceColor.WHITE,
     val selectedSquare: Square? = null,
     val legalTargets: Set<Square> = emptySet(),
     val legalPathOrbs: List<Square> = emptyList(),
@@ -57,5 +68,6 @@ data class Chess3DSnapshot(
     val lastMoveFrom: Square? = null,
     val lastMoveTo: Square? = null,
     val checkedKingSquare: Square? = null,
-    val activeAnimation: PieceWalkAnimation? = null
+    val activeAnimation: PieceWalkAnimation? = null,
+    val cameraSceneMode: CameraSceneMode = CameraSceneMode.GAMEPLAY
 )

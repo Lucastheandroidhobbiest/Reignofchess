@@ -31,6 +31,8 @@ class ChessGLSurfaceView(
     private var onSquareTapped: (Square) -> Unit
 ) : GLSurfaceView(context) {
 
+    var isInteractive: Boolean = true
+
     private var downX = 0f
     private var downY = 0f
     private var lastX = 0f
@@ -70,6 +72,7 @@ class ChessGLSurfaceView(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!isInteractive) return false
         scaleDetector.onTouchEvent(event)
 
         when (event.actionMasked) {
@@ -105,9 +108,13 @@ class ChessGLSurfaceView(
 
             MotionEvent.ACTION_UP -> {
                 if (!moved && !isScaling) {
-                    val picked = renderer.pickSquare(event.x, event.y)
-                    if (picked != null) {
-                        onSquareTapped(picked)
+                    if (renderer.isOpeningCeremonyActive) {
+                        renderer.skipOpeningCeremony()
+                    } else {
+                        val picked = renderer.pickSquare(event.x, event.y)
+                        if (picked != null) {
+                            onSquareTapped(picked)
+                        }
                     }
                 }
             }
@@ -120,12 +127,26 @@ class ChessGLSurfaceView(
 fun Chess3DViewport(
     snapshot: Chess3DSnapshot,
     cameraResetNonce: Int,
+    playTransitionNonce: Int = 0,
+    openingCeremonyNonce: Int = 0,
+    openingCeremonyFromSky: Boolean = true,
+    playerColor: com.lucastestlab.reignofchess.engine.PieceColor = com.lucastestlab.reignofchess.engine.PieceColor.WHITE,
+    interactive: Boolean = true,
     onSquareTapped: (Square) -> Unit,
+    onOpeningCeremonyFinished: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val renderer = remember { Chess3DRenderer() }
     val latestOnTap = rememberUpdatedState(onSquareTapped)
+    val latestOnCeremonyDone = rememberUpdatedState(onOpeningCeremonyFinished)
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(renderer) {
+        renderer.onOpeningCeremonyComplete = {
+            mainHandler.post { latestOnCeremonyDone.value() }
+        }
+    }
 
     LaunchedEffect(snapshot) {
         renderer.updateSnapshot(snapshot)
@@ -133,7 +154,22 @@ fun Chess3DViewport(
 
     LaunchedEffect(cameraResetNonce) {
         if (cameraResetNonce > 0) {
-            renderer.resetCamera(faceBlack = false)
+            renderer.resetCamera(faceBlack = playerColor == com.lucastestlab.reignofchess.engine.PieceColor.BLACK)
+        }
+    }
+
+    LaunchedEffect(playTransitionNonce) {
+        if (playTransitionNonce > 0) {
+            renderer.triggerPlayCameraTransition(faceBlack = playerColor == com.lucastestlab.reignofchess.engine.PieceColor.BLACK)
+        }
+    }
+
+    LaunchedEffect(openingCeremonyNonce) {
+        if (openingCeremonyNonce > 0) {
+            renderer.triggerOpeningCeremony(
+                fromSky = openingCeremonyFromSky,
+                chosenColor = playerColor
+            )
         }
     }
 
@@ -161,11 +197,13 @@ fun Chess3DViewport(
                 renderer = renderer,
                 onSquareTapped = { sq -> latestOnTap.value(sq) }
             ).also { view ->
+                view.isInteractive = interactive
                 surfaceRef[0] = view
                 renderer.updateSnapshot(snapshot)
             }
         },
         update = { view ->
+            view.isInteractive = interactive
             view.updateTapCallback { sq -> latestOnTap.value(sq) }
             renderer.updateSnapshot(snapshot)
         }

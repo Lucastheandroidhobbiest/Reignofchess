@@ -46,6 +46,9 @@ class ChessGameController(
     var aiDifficulty by mutableStateOf(AiDifficulty.MEDIUM)
         private set
 
+    var playerColor by mutableStateOf(PieceColor.WHITE)
+        private set
+
     var selectedSquare by mutableStateOf<Square?>(null)
         private set
 
@@ -70,10 +73,19 @@ class ChessGameController(
     var isAiThinking by mutableStateOf(false)
         private set
 
+    var isOpeningCeremonyRunning by mutableStateOf(false)
+        private set
+
     var isMuted by mutableStateOf(false)
         private set
 
     var cameraResetNonce by mutableIntStateOf(0)
+        private set
+
+    var openingCeremonyNonce by mutableIntStateOf(0)
+        private set
+
+    var openingCeremonyFromSky by mutableStateOf(true)
         private set
 
     private val history = ArrayDeque<ChessBoardState>()
@@ -105,6 +117,13 @@ class ChessGameController(
 
     val kingChessSubtitle: String
         get() {
+            if (isOpeningCeremonyRunning) {
+                return if (playerColor == PieceColor.WHITE) {
+                    "The Great Hand places White's pieces along the board..."
+                } else {
+                    "The Great Hand places Black's pieces along the board..."
+                }
+            }
             val anim = activeAnimation
             if (anim != null) {
                 return if (anim.isCaptureDuel) {
@@ -114,7 +133,8 @@ class ChessGameController(
                 }
             }
             if (isAiThinking) {
-                return "Oh dear... the black kingdom is plotting its next step..."
+                val aiSide = if (playerColor == PieceColor.WHITE) "black" else "white"
+                return "Oh dear... the $aiSide kingdom is plotting its next step..."
             }
             if (stagedMove != null) {
                 return "Press Confirm to march to the lit square, or Cancel to pick again."
@@ -146,7 +166,9 @@ class ChessGameController(
             }
         }
 
-    fun build3DSnapshot(): Chess3DSnapshot {
+    fun build3DSnapshot(
+        cameraSceneMode: com.lucastestlab.reignofchess.gl3d.CameraSceneMode = com.lucastestlab.reignofchess.gl3d.CameraSceneMode.GAMEPLAY
+    ): Chess3DSnapshot {
         val checkedKing = if (boardState.status == GameStatus.CHECK ||
             boardState.status == GameStatus.CHECKMATE_WHITE_WINS ||
             boardState.status == GameStatus.CHECKMATE_BLACK_WINS
@@ -171,6 +193,7 @@ class ChessGameController(
             capturedByWhite = boardState.capturedByWhite,
             capturedByBlack = boardState.capturedByBlack,
             activeTurn = boardState.activeTurn,
+            playerColor = playerColor,
             selectedSquare = selectedSquare,
             legalTargets = legalMovesForSelected.map { it.to }.toSet(),
             legalPathOrbs = pathOrbs,
@@ -178,12 +201,40 @@ class ChessGameController(
             lastMoveFrom = boardState.lastMove?.move?.from,
             lastMoveTo = boardState.lastMove?.move?.to,
             checkedKingSquare = checkedKing,
-            activeAnimation = activeAnimation
+            activeAnimation = activeAnimation,
+            cameraSceneMode = cameraSceneMode
         )
     }
 
+    val hasMovesPlayed: Boolean
+        get() = history.isNotEmpty() || boardState.fullMoveNumber > 1
+
     fun toggleViewMode(mode: ViewMode) {
+        val changed = viewMode != mode
         viewMode = mode
+        if (changed && isOpeningCeremonyRunning) {
+            onOpeningCeremonyFinished()
+        }
+    }
+
+    fun selectPlayerColor(color: PieceColor) {
+        playerColor = color
+    }
+
+    fun updateSettings(
+        mode: GameMode,
+        difficulty: AiDifficulty,
+        newViewMode: ViewMode,
+        newPlayerColor: PieceColor = playerColor
+    ) {
+        val changedView = viewMode != newViewMode
+        gameMode = mode
+        aiDifficulty = difficulty
+        viewMode = newViewMode
+        playerColor = newPlayerColor
+        if (changedView && isOpeningCeremonyRunning) {
+            onOpeningCeremonyFinished()
+        }
     }
 
     fun toggleMute() {
@@ -195,13 +246,38 @@ class ChessGameController(
         cameraResetNonce++
     }
 
-    fun startNewGame(mode: GameMode = gameMode, difficulty: AiDifficulty = aiDifficulty) {
+    fun triggerOpeningCeremony(fromSky: Boolean) {
+        isOpeningCeremonyRunning = true
+        openingCeremonyFromSky = fromSky
+        openingCeremonyNonce++
+    }
+
+    fun onOpeningCeremonyFinished() {
+        if (!isOpeningCeremonyRunning && hasMovesPlayed) return
+        isOpeningCeremonyRunning = false
+        if (!boardState.isGameOver &&
+            activeAnimation == null &&
+            !isAiThinking &&
+            gameMode == GameMode.VS_AI &&
+            boardState.activeTurn != playerColor
+        ) {
+            triggerAiTurn()
+        }
+    }
+
+    fun startNewGame(
+        mode: GameMode = gameMode,
+        difficulty: AiDifficulty = aiDifficulty,
+        newPlayerColor: PieceColor = playerColor,
+        fromSky: Boolean = false
+    ) {
         animationJob?.cancel()
         aiJob?.cancel()
         soundEngine.setMarchActive(false)
         soundEngine.setCombatMusicActive(false)
         gameMode = mode
         aiDifficulty = difficulty
+        playerColor = newPlayerColor
         boardState = ChessEngine.createInitialState()
         history.clear()
         selectedSquare = null
@@ -210,17 +286,18 @@ class ChessGameController(
         pendingPromotionMoves = null
         activeAnimation = null
         isAiThinking = false
+        triggerOpeningCeremony(fromSky = fromSky)
     }
 
     fun undoMove() {
-        if (!canUndo) return
+        if (!canUndo || isOpeningCeremonyRunning) return
         selectedSquare = null
         legalMovesForSelected = emptyList()
         stagedMove = null
         pendingPromotionMoves = null
 
-        // In vs AI mode, undo both Black's reply and White's move so it returns to White's turn
-        if (gameMode == GameMode.VS_AI && history.size >= 2 && boardState.activeTurn == PieceColor.WHITE) {
+        // In vs AI mode, undo both AI's reply and player's move so it returns to player's turn
+        if (gameMode == GameMode.VS_AI && history.size >= 2 && boardState.activeTurn == playerColor) {
             history.removeLast()
             boardState = history.removeLast()
         } else {
@@ -229,8 +306,8 @@ class ChessGameController(
     }
 
     fun onSquareTapped(square: Square) {
-        if (boardState.isGameOver || activeAnimation != null || isAiThinking) return
-        if (gameMode == GameMode.VS_AI && boardState.activeTurn == PieceColor.BLACK) return
+        if (boardState.isGameOver || activeAnimation != null || isAiThinking || isOpeningCeremonyRunning) return
+        if (gameMode == GameMode.VS_AI && boardState.activeTurn != playerColor) return
 
         val currentSelected = selectedSquare
         val tappedPiece = boardState.pieceAt(square)
@@ -311,44 +388,32 @@ class ChessGameController(
         val capturedPiece = boardState.pieceAt(capturedSquare)
         val path = ChessEngine.getPathSquares(move.from, move.to, piece.type)
 
-        val is3D = viewMode == ViewMode.MODE_3D
-        val is3DCapture = is3D && capturedPiece != null
+        val isCaptureDuel = capturedPiece != null
         val isKingMoving = piece.type == PieceType.KING
         val dist = path.size.coerceAtLeast(1)
 
-        val kingCommandDurationMs: Long
-        val bowDurationMs: Long
-        val walkDurationMs: Long
-        val combatDurationMs: Long
-        val sidelineDurationMs: Long
-
-        if (is3D) {
-            kingCommandDurationMs = if (commandingKingSquare != null) {
-                if (isKingMoving) 760L else 1200L
-            } else {
-                0L
-            }
-            bowDurationMs = if (commandingKingSquare != null && !isKingMoving) 950L else 0L
-
-            val customWalkMs = soundEngine.pieceTrackDurationMs?.coerceIn(1800L, 60_000L)
-            walkDurationMs = customWalkMs ?: if (is3DCapture) {
-                (850L + dist * 135L).coerceAtMost(1550L)
-            } else {
-                (1150L + dist * 165L).coerceAtMost(2150L)
-            }
-
-            val customCombatMs = soundEngine.combatTrackDurationMs?.coerceIn(2200L, 60_000L)
-            combatDurationMs = if (is3DCapture) customCombatMs ?: 2250L else 0L
-            sidelineDurationMs = if (is3DCapture) 1450L else 0L
+        // Identical pacing, march speed, spacing, combat, and zero-jumpcut settle across both 3D and 2D!
+        val kingCommandDurationMs = if (commandingKingSquare != null) {
+            if (isKingMoving) 760L else 1200L
         } else {
-            kingCommandDurationMs = 0L
-            bowDurationMs = 0L
-            walkDurationMs = 520L
-            combatDurationMs = 0L
-            sidelineDurationMs = 0L
+            0L
+        }
+        val bowDurationMs = if (commandingKingSquare != null && !isKingMoving) 950L else 0L
+
+        val customWalkMs = soundEngine.pieceTrackDurationMs?.coerceIn(1800L, 60_000L)
+        val walkDurationMs = customWalkMs ?: if (isCaptureDuel) {
+            (920L + dist * 155L).coerceAtMost(1750L)
+        } else {
+            (1220L + dist * 185L).coerceAtMost(2350L)
         }
 
-        val durationMs = kingCommandDurationMs + bowDurationMs + walkDurationMs + combatDurationMs + sidelineDurationMs
+        // Smooth arrival settle at destination square so pieces never jumpcut or snap on arrival!
+        val settleDurationMs = if (isCaptureDuel) 0L else 380L
+        val customCombatMs = soundEngine.combatTrackDurationMs?.coerceIn(2600L, 60_000L)
+        val combatDurationMs = if (isCaptureDuel) customCombatMs ?: 3400L else 0L
+        val sidelineDurationMs = if (isCaptureDuel) 1850L else 0L
+
+        val durationMs = kingCommandDurationMs + bowDurationMs + walkDurationMs + settleDurationMs + combatDurationMs + sidelineDurationMs
 
         val anim = PieceWalkAnimation(
             move = move,
@@ -362,6 +427,7 @@ class ChessGameController(
             kingCommandDurationMs = kingCommandDurationMs,
             bowDurationMs = bowDurationMs,
             walkDurationMs = walkDurationMs,
+            settleDurationMs = settleDurationMs,
             combatDurationMs = combatDurationMs,
             sidelineDurationMs = sidelineDurationMs
         )
@@ -381,7 +447,7 @@ class ChessGameController(
             }
             soundEngine.setMarchActive(true)
 
-            if (is3DCapture) {
+            if (isCaptureDuel) {
                 delay(walkDurationMs)
                 soundEngine.setMarchActive(false)
                 soundEngine.setCombatMusicActive(true)
@@ -395,10 +461,12 @@ class ChessGameController(
                     delay(remainingCombatMs)
                 }
                 soundEngine.setCombatMusicActive(false)
-                delay(sidelineDurationMs)
+                delay(sidelineDurationMs + 100L)
             } else {
                 delay(walkDurationMs)
                 soundEngine.setMarchActive(false)
+                // Let the piece smoothly complete its walk & arrival settle (zero jumpcut in 3D & 2D!)
+                delay(settleDurationMs + 100L)
             }
 
             history.addLast(boardState)
@@ -406,13 +474,13 @@ class ChessGameController(
             boardState = updated
             activeAnimation = null
 
-            when {
-                updated.status == GameStatus.CHECKMATE_WHITE_WINS ||
-                updated.status == GameStatus.CHECKMATE_BLACK_WINS -> soundEngine.playVictoryFanfare()
-                capturedPiece != null && !is3DCapture -> soundEngine.playCaptureClash()
+            if (updated.status == GameStatus.CHECKMATE_WHITE_WINS ||
+                updated.status == GameStatus.CHECKMATE_BLACK_WINS
+            ) {
+                soundEngine.playVictoryFanfare()
             }
 
-            if (!updated.isGameOver && gameMode == GameMode.VS_AI && updated.activeTurn == PieceColor.BLACK) {
+            if (!updated.isGameOver && gameMode == GameMode.VS_AI && updated.activeTurn != playerColor) {
                 triggerAiTurn()
             }
         }

@@ -13,11 +13,23 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 private data class ColorRgb(val r: Float, val g: Float, val b: Float)
+
+private data class TownPeasant(
+    val waypoints: List<Vec3>,
+    val speed: Float,
+    val phaseOffset: Float,
+    val isWhite: Boolean,
+    val role: Int,
+    val tunic: ColorRgb,
+    val hat: ColorRgb,
+    val scale: Float = 0.86f
+)
 
 private data class FactionPalette(
     val armor: ColorRgb,
@@ -60,26 +72,185 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
     private var viewportWidth = 1
     private var viewportHeight = 1
 
-    // Smooth camera & King Chess animation state (render thread)
-    private var currentCamEye = Vec3(0f, 9.2f, 9.8f)
-    private var currentCamTarget = Vec3(0f, 0.35f, 0f)
+    // Smooth camera & King Chess animation state (render thread — starts in the sky, straight forward, no rotation!)
+    private var currentCamEye = HOME_SKY_EYE
+    private var currentCamTarget = HOME_SKY_TARGET
     private var kingPointBlend = 0f
     private var kingCurrentYaw = 0f
     private var lastFrameMs = SystemClock.uptimeMillis()
 
-    // Non-locked spawned walk camera, King focus, & hard-cut combat/spectator camera state
+    // Non-locked spawned walk camera, King focus, & cinematic combat/spectator camera state
     @Volatile private var userCameraTouchSeq: Int = 0
+    @Volatile private var pendingPlayTransition: Boolean = false
+    @Volatile private var pendingOpeningCeremony: Boolean = false
+    @Volatile private var pendingOpeningFromSky: Boolean = true
+    @Volatile private var pendingOpeningColor: PieceColor = PieceColor.WHITE
+    @Volatile private var pendingSkipOpeningCeremony: Boolean = false
+    @Volatile var isOpeningCeremonyActive: Boolean = false
+        private set
+    @Volatile var onOpeningCeremonyComplete: (() -> Unit)? = null
+
+    private var lastSceneMode: CameraSceneMode = CameraSceneMode.HOME_SHOWCASE
+    private var homeShowcaseYawDeg: Float = 0f
+    private var playTransitionProgress: Float = 1f
+    private var playTransitionFromOrbit: Boolean = false
+    private var playTransStartYaw: Float = 0f
+    private var playTransStartHorizRadius: Float = 11.0f
+    private var playTransStartEye: Vec3 = HOME_SKY_EYE
+    private var playTransStartTarget: Vec3 = HOME_SKY_TARGET
+    private var playTransStartTouchSeq: Int = 0
+
+    // Opening Ceremony ("The God's Great Human Hand" placing chosen side's classic regular pieces -> awakening all 32)
+    private var openingCeremonyActive: Boolean = false
+    private var openingCeremonyFromSky: Boolean = true
+    private var openingCeremonyColor: PieceColor = PieceColor.WHITE
+    private var openingPlacementOrder: List<Square> = WHITE_OPENING_ORDER
+    private var openingCeremonyElapsedSec: Float = 0f
+    private var openingCeremonyStartEye: Vec3 = HOME_SKY_EYE
+    private var openingCeremonyStartTarget: Vec3 = HOME_SKY_TARGET
+    private var openingCeremonyTouchSeq: Int = 0
+
+    // Real-time persistent crowd-yielding & smooth-rotation state (zero clipping, zero pushing, zero jumpcuts!)
+    private val pieceYieldOffsets = HashMap<Int, Vec3>(40)
+    private val pieceYieldWalkPhase = HashMap<Int, Float>(40)
+    private val pieceYieldSpeed = HashMap<Int, Float>(40)
+    private val pieceDesiredOffsets = HashMap<Int, Vec3>(40)
+    private val pieceChosenYieldDir = HashMap<Int, Vec3>(40)
+    private val pieceStandingBases = HashMap<Int, Vec3>(40)
+    private val pieceStandingColors = HashMap<Int, PieceColor>(40)
+    private val pieceStandingTypes = HashMap<Int, PieceType>(40)
+    private val pieceRenderYaw = HashMap<Int, Float>(40)
+    private val activePieceIds = HashSet<Int>(40)
+    private var spacingTrackedAnimStartMs: Long = -1L
+
+    // GL-thread synchronized animation clock & smooth camera transitions
+    private var animFirstSeenStartMs: Long = -1L
+    private var animLocalOriginMs: Long = 0L
     private var trackedAnimStartMs: Long = -1L
     private var animStartTouchSeq: Int = 0
     private var activeCameraShotId: Int = SHOT_NONE
     private var walkSpawnEye = Vec3(0f, 2.2f, 5.2f)
-    private var combatCamEye = Vec3(0f, 1.4f, 2.2f)
+    private var walkCamEntryStartEye = Vec3(0f, 2.2f, 5.2f)
+    private var walkCamEntryStartTarget = Vec3(0f, 0.7f, 0f)
+    private var walkCamEntryElapsedSec = 1f
+    private var combatShotStartEye = Vec3(0f, 1.5f, 2.5f)
+    private var combatShotEndEye = Vec3(0f, 1.4f, 2.2f)
     private var combatCamTarget = Vec3(0f, 0.65f, 0f)
-    private var spectatorCamEye = Vec3(0f, 1.4f, 2.2f)
+    private var spectatorShotStartEye = Vec3(0f, 1.4f, 2.2f)
+    private var spectatorShotEndEye = Vec3(0f, 1.35f, 2.0f)
     private var spectatorCamTarget = Vec3(0f, 0.70f, 0f)
-    private var kingCamEye = Vec3(0f, 1.4f, 2.2f)
+    private var kingShotStartEye = Vec3(0f, 1.4f, 2.2f)
+    private var kingShotEndEye = Vec3(0f, 1.35f, 2.0f)
     private var kingCamTarget = Vec3(0f, 0.85f, 0f)
     private var blackKingCurrentYaw = 180f
+
+    // Roaming off-duty chess peasants & villagers living freely around the medieval kingdom
+    private val townPeasants: List<TownPeasant> = listOf(
+        // West Market & Fountain Courtyard
+        TownPeasant(
+            waypoints = listOf(
+                Vec3(-5.70f, 0f, -2.20f),
+                Vec3(-5.72f, 0f, -0.70f),
+                Vec3(-5.68f, 0f, 1.40f),
+                Vec3(-5.72f, 0f, 2.40f)
+            ),
+            speed = 0.62f, phaseOffset = 0.0f, isWhite = true, role = 0,
+            tunic = ColorRgb(0.76f, 0.30f, 0.24f), hat = ColorRgb(0.54f, 0.40f, 0.24f)
+        ),
+        TownPeasant(
+            waypoints = listOf(
+                Vec3(-7.52f, 0f, -1.10f),
+                Vec3(-7.52f, 0f, 1.25f),
+                Vec3(-6.05f, 0f, 1.25f),
+                Vec3(-6.05f, 0f, -1.10f)
+            ),
+            speed = 0.54f, phaseOffset = 3.2f, isWhite = true, role = 3,
+            tunic = ColorRgb(0.24f, 0.44f, 0.66f), hat = ColorRgb(0.86f, 0.76f, 0.44f)
+        ),
+        TownPeasant(
+            waypoints = listOf(
+                Vec3(-5.75f, 0f, 3.80f),
+                Vec3(-7.25f, 0f, 3.85f),
+                Vec3(-7.25f, 0f, 4.95f),
+                Vec3(-5.75f, 0f, 4.90f)
+            ),
+            speed = 0.58f, phaseOffset = 6.1f, isWhite = true, role = 1,
+            tunic = ColorRgb(0.32f, 0.54f, 0.32f), hat = ColorRgb(0.34f, 0.24f, 0.16f)
+        ),
+        // South Royal Castle Gatehouse Boulevard (King Chess's kingdom)
+        TownPeasant(
+            waypoints = listOf(
+                Vec3(-3.80f, 0f, 5.42f),
+                Vec3(-1.30f, 0f, 5.50f),
+                Vec3(1.50f, 0f, 5.45f),
+                Vec3(3.85f, 0f, 5.42f)
+            ),
+            speed = 0.66f, phaseOffset = 1.7f, isWhite = true, role = 0,
+            tunic = ColorRgb(0.84f, 0.62f, 0.22f), hat = ColorRgb(0.60f, 0.32f, 0.18f)
+        ),
+        TownPeasant(
+            waypoints = listOf(
+                Vec3(2.90f, 0f, 5.95f),
+                Vec3(0.40f, 0f, 5.92f),
+                Vec3(-2.60f, 0f, 5.95f)
+            ),
+            speed = 0.56f, phaseOffset = 4.5f, isWhite = true, role = 1,
+            tunic = ColorRgb(0.86f, 0.82f, 0.72f), hat = ColorRgb(0.74f, 0.22f, 0.22f)
+        ),
+        // East Blacksmith Forge & Market Avenue
+        TownPeasant(
+            waypoints = listOf(
+                Vec3(5.68f, 0f, 2.10f),
+                Vec3(5.68f, 0f, -0.40f),
+                Vec3(5.72f, 0f, -2.20f),
+                Vec3(7.15f, 0f, -1.60f)
+            ),
+            speed = 0.60f, phaseOffset = 2.4f, isWhite = true, role = 0,
+            tunic = ColorRgb(0.56f, 0.36f, 0.22f), hat = ColorRgb(0.28f, 0.22f, 0.18f)
+        ),
+        TownPeasant(
+            waypoints = listOf(
+                Vec3(5.72f, 0f, 4.10f),
+                Vec3(7.35f, 0f, 4.10f),
+                Vec3(7.35f, 0f, 1.35f),
+                Vec3(5.72f, 0f, 1.35f)
+            ),
+            speed = 0.55f, phaseOffset = 7.8f, isWhite = false, role = 1,
+            tunic = ColorRgb(0.36f, 0.24f, 0.46f), hat = ColorRgb(0.24f, 0.24f, 0.30f)
+        ),
+        // North Dark Citadel Boulevard (Off-duty Black kingdom folk)
+        TownPeasant(
+            waypoints = listOf(
+                Vec3(-3.60f, 0f, -5.45f),
+                Vec3(-0.90f, 0f, -5.52f),
+                Vec3(2.40f, 0f, -5.46f),
+                Vec3(3.80f, 0f, -5.45f)
+            ),
+            speed = 0.64f, phaseOffset = 5.1f, isWhite = false, role = 0,
+            tunic = ColorRgb(0.30f, 0.22f, 0.38f), hat = ColorRgb(0.18f, 0.18f, 0.24f)
+        ),
+        TownPeasant(
+            waypoints = listOf(
+                Vec3(1.80f, 0f, -5.98f),
+                Vec3(-2.10f, 0f, -5.98f),
+                Vec3(-2.10f, 0f, -5.40f)
+            ),
+            speed = 0.52f, phaseOffset = 9.0f, isWhite = false, role = 3,
+            tunic = ColorRgb(0.22f, 0.28f, 0.42f), hat = ColorRgb(0.52f, 0.46f, 0.62f)
+        ),
+        // Off-duty mounted knight gently patrolling the outer West-South village avenue
+        TownPeasant(
+            waypoints = listOf(
+                Vec3(-4.40f, 0f, 5.72f),
+                Vec3(-4.40f, 0f, 6.20f),
+                Vec3(4.40f, 0f, 6.20f),
+                Vec3(4.40f, 0f, 5.72f)
+            ),
+            speed = 0.85f, phaseOffset = 0.9f, isWhite = true, role = 2,
+            tunic = ColorRgb(0.92f, 0.88f, 0.78f), hat = ColorRgb(0.90f, 0.72f, 0.24f),
+            scale = 0.84f
+        )
+    )
 
     // Shader handles
     private var program = 0
@@ -168,6 +339,49 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
         userCameraTouchSeq++
     }
 
+    /**
+     * Smoothly descends from the Home Screen sky straight into the
+     * exact Reset Cam gameplay vantage when resuming an active match!
+     */
+    fun triggerPlayCameraTransition(faceBlack: Boolean = false) {
+        orbitYawDeg = if (faceBlack) 180f else 0f
+        orbitPitchDeg = 42f
+        orbitDistance = 13.4f
+        pendingPlayTransition = true
+    }
+
+    /**
+     * Launches the Match-Start "God's Great Human Hand" Opening Ceremony:
+     * opponent pieces stand as classic regular Staunton pieces while the floating human hand
+     * places the chosen side's pieces (White or Black) along the board in close-up, finishing with
+     * the hero King placement, before turning back and awakening all 32 living entities!
+     */
+    fun triggerOpeningCeremony(fromSky: Boolean, chosenColor: PieceColor = PieceColor.WHITE) {
+        orbitYawDeg = if (chosenColor == PieceColor.BLACK) 180f else 0f
+        orbitPitchDeg = 42f
+        orbitDistance = 13.4f
+        pendingOpeningFromSky = fromSky
+        pendingOpeningColor = chosenColor
+        pendingSkipOpeningCeremony = false
+        pendingOpeningCeremony = true
+    }
+
+    fun skipOpeningCeremony() {
+        if (openingCeremonyActive || pendingOpeningCeremony) {
+            pendingSkipOpeningCeremony = true
+        }
+    }
+
+    private fun finishOpeningCeremony() {
+        val wasActive = openingCeremonyActive
+        openingCeremonyActive = false
+        isOpeningCeremonyActive = false
+        pendingSkipOpeningCeremony = false
+        if (wasActive) {
+            onOpeningCeremonyComplete?.invoke()
+        }
+    }
+
     fun orbitBy(deltaYawDeg: Float, deltaPitchDeg: Float) {
         orbitYawDeg = (orbitYawDeg + deltaYawDeg) % 360f
         orbitPitchDeg = (orbitPitchDeg + deltaPitchDeg).coerceIn(minPitchForDistance(orbitDistance), 78f)
@@ -206,7 +420,7 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        GLES20.glClearColor(0.08f, 0.07f, 0.11f, 1.0f)
+        GLES20.glClearColor(0.09f, 0.13f, 0.24f, 1.0f)
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
@@ -272,8 +486,13 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
 
         val anim = snap.activeAnimation
         val elapsedMs = if (anim != null) {
-            (nowMs - anim.startTimeMs).coerceIn(0L, anim.durationMs)
+            if (anim.startTimeMs != animFirstSeenStartMs) {
+                animFirstSeenStartMs = anim.startTimeMs
+                animLocalOriginMs = nowMs
+            }
+            (nowMs - animLocalOriginMs).coerceIn(0L, anim.durationMs)
         } else {
+            animFirstSeenStartMs = -1L
             0L
         }
         val movingWorldPos = if (anim != null) computeAttackerWorldPosition(anim, elapsedMs) else null
@@ -296,10 +515,12 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
         GLES20.glUniform3f(uLightDirHandle, lightDir.x, lightDir.y, lightDir.z)
         GLES20.glUniform3f(uEyePosHandle, currentCamEye.x, currentCamEye.y, currentCamEye.z)
 
+        drawMedievalSky(timeSec)
         drawMedievalChessCity(timeSec)
         drawChessBoard(snap, anim, timeSec)
         drawCapturedSidelinePieces(snap)
         drawPieces(snap, anim, elapsedMs, movingWorldPos, timeSec, dtSec)
+        drawOpeningGodHand(snap, timeSec)
         drawFloatingDirectionSpheres(snap, anim, elapsedMs, timeSec)
     }
 
@@ -310,6 +531,39 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
         movingWorldPos: Vec3?,
         dtSec: Float
     ) {
+        // === HOME SCREEN (In the sky, no rotation, straight forward!) & CREDITS ===
+        if (snap.cameraSceneMode == CameraSceneMode.HOME_SHOWCASE ||
+            snap.cameraSceneMode == CameraSceneMode.CREDITS_PANORAMA
+        ) {
+            trackedAnimStartMs = -1L
+            activeCameraShotId = SHOT_NONE
+            if (openingCeremonyActive) {
+                finishOpeningCeremony()
+            }
+            pendingOpeningCeremony = false
+            lastSceneMode = snap.cameraSceneMode
+
+            val isCredits = snap.cameraSceneMode == CameraSceneMode.CREDITS_PANORAMA
+            val showcaseEye: Vec3
+            val showcaseTarget: Vec3
+            if (isCredits) {
+                homeShowcaseYawDeg = (homeShowcaseYawDeg + dtSec * 5.2f) % 360f
+                showcaseEye = sphericalEye(homeShowcaseYawDeg, 31f, 14.4f, 0.35f)
+                showcaseTarget = Vec3(0f, 0.65f, 0f)
+            } else {
+                // Stationary in the sky directly behind White's side with zero rotation,
+                // looking straight forward horizontally across the open sky where logo & menu float!
+                homeShowcaseYawDeg = 0f
+                showcaseEye = HOME_SKY_EYE
+                showcaseTarget = HOME_SKY_TARGET
+            }
+
+            val rate = (dtSec * 4.2f).coerceIn(0.06f, 1f)
+            currentCamEye = Math3D.lerpVec3(currentCamEye, showcaseEye, rate)
+            currentCamTarget = Math3D.lerpVec3(currentCamTarget, showcaseTarget, rate)
+            return
+        }
+
         val yawRad = Math.toRadians(orbitYawDeg.toDouble()).toFloat()
         val safePitchDeg = orbitPitchDeg.coerceIn(minPitchForDistance(orbitDistance), 78f)
         val pitchRad = Math.toRadians(safePitchDeg.toDouble()).toFloat()
@@ -323,6 +577,124 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
             z = cos(yawRad) * horiz
         )
         val orbitTarget = Vec3(0f, targetHeight, 0f)
+
+        // Start Match-Start "God's Great Human Hand" Opening Ceremony when triggered
+        if (pendingOpeningCeremony && anim == null) {
+            pendingOpeningCeremony = false
+            pendingPlayTransition = false
+            playTransitionProgress = 1f
+            lastSceneMode = CameraSceneMode.GAMEPLAY
+            openingCeremonyActive = true
+            isOpeningCeremonyActive = true
+            openingCeremonyFromSky = pendingOpeningFromSky
+            openingCeremonyColor = pendingOpeningColor
+            openingPlacementOrder = if (openingCeremonyColor == PieceColor.WHITE) WHITE_OPENING_ORDER else BLACK_OPENING_ORDER
+            openingCeremonyElapsedSec = 0f
+            openingCeremonyStartEye = currentCamEye
+            openingCeremonyStartTarget = currentCamTarget
+            openingCeremonyTouchSeq = userCameraTouchSeq
+        }
+
+        // === OPENING CEREMONY CAMERA: Close-up floating hand places chosen side's pieces (White or Black) along the board,
+        //     all pieces remain regular until the final King placement finishes, then turns smoothly back & awakens all 32! ===
+        if (openingCeremonyActive) {
+            if (anim != null || pendingSkipOpeningCeremony || userCameraTouchSeq != openingCeremonyTouchSeq || snap.selectedSquare != null) {
+                finishOpeningCeremony()
+            } else {
+                openingCeremonyElapsedSec += dtSec
+                if (openingCeremonyElapsedSec >= CEREMONY_TOTAL_SEC) {
+                    finishOpeningCeremony()
+                    currentCamEye = orbitEye
+                    currentCamTarget = orbitTarget
+                } else {
+                    val t = openingCeremonyElapsedSec
+                    val sideSign = if (openingCeremonyColor == PieceColor.WHITE) 1f else -1f
+                    val firstSqW = Math3D.boardToWorld(openingPlacementOrder.first(), y = 0.04f)
+                    val firstCloseEye = Vec3(firstSqW.x + 2.05f * sideSign, 2.32f, firstSqW.z + 2.55f * sideSign)
+                    val firstCloseTarget = Vec3(firstSqW.x, 0.72f, firstSqW.z)
+
+                    val kingSq = openingPlacementOrder.last()
+                    val kingW = Math3D.boardToWorld(kingSq, y = 0.04f)
+                    val heroStartEye = Vec3(kingW.x + 2.30f * sideSign, 2.52f, kingW.z + 2.65f * sideSign)
+                    val heroStartTarget = Vec3(kingW.x, 1.18f, kingW.z)
+                    val heroEndEye = Vec3(kingW.x + 1.80f * sideSign, 2.00f, kingW.z + 2.15f * sideSign)
+                    val heroEndTarget = Vec3(kingW.x, 0.68f, kingW.z)
+
+                    when {
+                        t < CEREMONY_APPROACH_END -> {
+                            val p = Math3D.easeInOutCubic((t / CEREMONY_APPROACH_END).coerceIn(0f, 1f))
+                            currentCamEye = Math3D.lerpVec3(openingCeremonyStartEye, firstCloseEye, p)
+                            currentCamTarget = Math3D.lerpVec3(openingCeremonyStartTarget, firstCloseTarget, p)
+                        }
+                        t < CEREMONY_ROW_END -> {
+                            val idx = ((t - CEREMONY_APPROACH_END) / CEREMONY_PIECE_STEP).toInt().coerceIn(0, 14)
+                            val sqW = Math3D.boardToWorld(openingPlacementOrder[idx], y = 0.04f)
+                            val desiredEye = Vec3(sqW.x + 2.05f * sideSign, 2.32f, sqW.z + 2.55f * sideSign)
+                            val desiredTarget = Vec3(sqW.x, 0.72f, sqW.z)
+                            val trackRate = (dtSec * 4.4f).coerceIn(0.06f, 1f)
+                            currentCamEye = Math3D.lerpVec3(currentCamEye, desiredEye, trackRate)
+                            currentCamTarget = Math3D.lerpVec3(currentCamTarget, desiredTarget, trackRate)
+                        }
+                        t < CEREMONY_KING_ENTER_END -> {
+                            val glideRate = (dtSec * 5.2f).coerceIn(0.08f, 1f)
+                            currentCamEye = Math3D.lerpVec3(currentCamEye, heroStartEye, glideRate)
+                            currentCamTarget = Math3D.lerpVec3(currentCamTarget, heroStartTarget, glideRate)
+                        }
+                        t < CEREMONY_HAND_LIFT_END -> {
+                            val p = Math3D.smoothstep(((t - CEREMONY_KING_ENTER_END) / (CEREMONY_HAND_LIFT_END - CEREMONY_KING_ENTER_END)).coerceIn(0f, 1f))
+                            currentCamEye = Math3D.lerpVec3(heroStartEye, heroEndEye, p)
+                            currentCamTarget = Math3D.lerpVec3(heroStartTarget, heroEndTarget, p)
+                        }
+                        else -> {
+                            val p = Math3D.easeInOutCubic(((t - CEREMONY_HAND_LIFT_END) / (CEREMONY_TOTAL_SEC - CEREMONY_HAND_LIFT_END)).coerceIn(0f, 1f))
+                            currentCamEye = Math3D.lerpVec3(heroEndEye, orbitEye, p)
+                            currentCamTarget = Math3D.lerpVec3(heroEndTarget, orbitTarget, p)
+                        }
+                    }
+                    return
+                }
+            }
+        }
+
+        // Detect transition from Home Sky / Credits into Gameplay (Resume Play) -> tight smooth descent behind White's pieces!
+        if (pendingPlayTransition || lastSceneMode != CameraSceneMode.GAMEPLAY) {
+            playTransitionFromOrbit = (lastSceneMode == CameraSceneMode.CREDITS_PANORAMA)
+            lastSceneMode = CameraSceneMode.GAMEPLAY
+            pendingPlayTransition = false
+            playTransStartYaw = homeShowcaseYawDeg
+            playTransStartHorizRadius = sqrt(
+                currentCamEye.x * currentCamEye.x + currentCamEye.z * currentCamEye.z
+            ).coerceAtLeast(2.0f)
+            playTransStartEye = currentCamEye
+            playTransStartTarget = currentCamTarget
+            playTransitionProgress = 0f
+            playTransStartTouchSeq = userCameraTouchSeq
+        }
+
+        // Resume Play -> tight, crisp smooth descent & ~42-45° pitch from sky right behind White's pieces (Reset Cam)!
+        if (playTransitionProgress < 1f && anim == null) {
+            if (userCameraTouchSeq != playTransStartTouchSeq) {
+                playTransitionProgress = 1f
+            } else {
+                playTransitionProgress = (playTransitionProgress + dtSec / 0.95f).coerceAtMost(1f)
+                val eased = Math3D.easeInOutCubic(playTransitionProgress)
+                if (playTransitionFromOrbit) {
+                    val interpYaw = lerpAngleDeg(playTransStartYaw, orbitYawDeg, eased)
+                    val interpYawRad = Math.toRadians(interpYaw.toDouble()).toFloat()
+                    val interpHoriz = Math3D.lerp(playTransStartHorizRadius, horiz, eased)
+                    val interpEyeY = Math3D.lerp(playTransStartEye.y, orbitEye.y, eased)
+                    currentCamEye = Vec3(
+                        x = sin(interpYawRad) * interpHoriz,
+                        y = interpEyeY,
+                        z = cos(interpYawRad) * interpHoriz
+                    )
+                } else {
+                    currentCamEye = Math3D.lerpVec3(playTransStartEye, orbitEye, eased)
+                }
+                currentCamTarget = Math3D.lerpVec3(playTransStartTarget, orbitTarget, eased)
+                return
+            }
+        }
 
         if (anim == null || movingWorldPos == null) {
             trackedAnimStartMs = -1L
@@ -355,18 +727,23 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
             val travelDir = (toW - fromW).let { v ->
                 if (v.length() > 0.01f) v.normalized() else Vec3(0f, 0f, -1f)
             }
-            val sideDir = Vec3(-travelDir.z, 0f, travelDir.x)
-            val rawSpawn = fromW - travelDir * 2.75f + sideDir * 0.62f + Vec3(0f, 1.88f, 0f)
-            val clampedX = rawSpawn.x.coerceIn(-5.45f, 5.45f)
-            val clampedZ = rawSpawn.z.coerceIn(-5.75f, 5.75f)
-            val clampShift = abs(rawSpawn.x - clampedX) + abs(rawSpawn.z - clampedZ)
-            walkSpawnEye = Vec3(clampedX, rawSpawn.y + (clampShift * 0.22f).coerceAtMost(0.55f), clampedZ)
+            val sideA = Vec3(-travelDir.z, 0f, travelDir.x)
+            val sideB = Vec3(travelDir.z, 0f, -travelDir.x)
+            val candA = clampCameraToArena(fromW - travelDir * 2.75f + sideA * 0.65f + Vec3(0f, 1.92f, 0f))
+            val candB = clampCameraToArena(fromW - travelDir * 2.75f + sideB * 0.65f + Vec3(0f, 1.92f, 0f))
+            val lookHint = fromW + Vec3(0f, 0.72f, 0f)
+            walkSpawnEye = if (
+                computeOcclusionScore(candA, lookHint, snap, anim.move.from, anim.capturedSquare) <=
+                computeOcclusionScore(candB, lookHint, snap, anim.move.from, anim.capturedSquare)
+            ) candA else candB
         }
 
         // === PHASE 1: KING COMMAND SHOT (camera focuses on the King processing & pointing!) ===
         if (anim.hasKingCommand && elapsedMs < anim.bowStartMs) {
             val kingSq = anim.commandingKingSquare!!
             val kingW = Math3D.boardToWorld(kingSq)
+            val kingCmdT = (elapsedMs.toFloat() / anim.kingCommandDurationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+
             if (activeCameraShotId != SHOT_KING) {
                 activeCameraShotId = SHOT_KING
                 animStartTouchSeq = userCameraTouchSeq
@@ -378,18 +755,19 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
                 }
                 val perpA = Vec3(-lookDir.z, 0f, lookDir.x)
                 val perpB = Vec3(lookDir.z, 0f, -lookDir.x)
-                val chosenSide = if ((kingW + perpA).length() <= (kingW + perpB).length()) perpA else perpB
-
-                val rawKingEye = kingW + lookDir * 2.05f + chosenSide * 1.05f + Vec3(0f, 1.38f, 0f)
-                kingCamEye = Vec3(
-                    rawKingEye.x.coerceIn(-5.25f, 5.25f),
-                    rawKingEye.y,
-                    rawKingEye.z.coerceIn(-5.45f, 5.45f)
-                )
                 kingCamTarget = kingW + Vec3(0f, 0.88f, 0f)
 
-                // Hard cut to the commanding King!
-                currentCamEye = kingCamEye
+                val candA = clampCameraToArena(kingW + lookDir * 2.10f + perpA * 1.12f + Vec3(0f, 1.48f, 0f))
+                val candB = clampCameraToArena(kingW + lookDir * 2.10f + perpB * 1.12f + Vec3(0f, 1.48f, 0f))
+                val chosenSide = if (
+                    computeOcclusionScore(candA, kingCamTarget, snap, kingSq, anim.move.from) <=
+                    computeOcclusionScore(candB, kingCamTarget, snap, kingSq, anim.move.from)
+                ) perpA else perpB
+
+                kingShotStartEye = clampCameraToArena(kingW + lookDir * 2.25f + chosenSide * 1.20f + Vec3(0f, 1.54f, 0f))
+                kingShotEndEye = clampCameraToArena(kingW + lookDir * 1.98f + chosenSide * 0.96f + Vec3(0f, 1.40f, 0f))
+
+                currentCamEye = kingShotStartEye
                 currentCamTarget = kingCamTarget
                 return
             }
@@ -399,23 +777,28 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
                 currentCamEye = Math3D.lerpVec3(currentCamEye, orbitEye, followRate)
                 currentCamTarget = Math3D.lerpVec3(currentCamTarget, orbitTarget, followRate)
             } else {
-                currentCamEye = kingCamEye
+                val drift = Math3D.smoothstep(kingCmdT)
+                currentCamEye = Math3D.lerpVec3(kingShotStartEye, kingShotEndEye, drift)
                 currentCamTarget = kingCamTarget
             }
             return
         }
 
-        // === PHASE 4 & 5: COMBAT MODE (Duel -> Spectator Reaction -> Decisive Blow) & SIDELINE ===
+        // === PHASE 4 & 5: COMBAT MODE (Dynamic Clash -> Wooden-Eyes Spectator -> Heroic Decisive Blow) & SIDELINE ===
         if (anim.isCaptureDuel && elapsedMs >= anim.combatStartMs) {
             val defenderW = Math3D.boardToWorld(anim.capturedSquare!!)
             val standPos = computeCombatStandPosition(anim)
             val duelMid = (standPos + defenderW) * 0.5f
+            val duelAxis = (defenderW - standPos).let { v ->
+                val flat = Vec3(v.x, 0f, v.z)
+                if (flat.length() > 0.01f) flat.normalized() else Vec3(0f, 0f, -1f)
+            }
 
             if (elapsedMs < anim.sidelineStartMs) {
                 val combatT = ((elapsedMs - anim.combatStartMs).toFloat() / anim.combatDurationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
                 val desiredShot = when {
                     combatT < 0.36f -> SHOT_COMBAT_DUEL
-                    combatT < 0.62f -> SHOT_SPECTATOR
+                    combatT < 0.64f -> SHOT_SPECTATOR
                     else -> SHOT_COMBAT_FINISH
                 }
 
@@ -423,48 +806,71 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
                     activeCameraShotId = desiredShot
                     animStartTouchSeq = userCameraTouchSeq
 
-                    // Precompute close-up duel framing
-                    val duelAxis = (defenderW - standPos).let { v ->
-                        if (v.length() > 0.01f) v.normalized() else Vec3(0f, 0f, -1f)
-                    }
-                    val perpA = Vec3(-duelAxis.z, 0f, duelAxis.x)
-                    val perpB = Vec3(duelAxis.z, 0f, -duelAxis.x)
-                    val sideDir = if ((duelMid + perpA).length() <= (duelMid + perpB).length()) perpA else perpB
-                    val rawCombatEye = duelMid + sideDir * 2.30f - duelAxis * 0.28f + Vec3(0f, 1.24f, 0f)
-                    combatCamEye = Vec3(
-                        rawCombatEye.x.coerceIn(-5.25f, 5.25f),
-                        rawCombatEye.y,
-                        rawCombatEye.z.coerceIn(-5.45f, 5.45f)
-                    )
-                    combatCamTarget = duelMid + Vec3(0f, 0.66f, 0f)
+                    val clearSide = pickClearCombatSide(duelMid, duelAxis, snap, anim.move.from, anim.capturedSquare)
+                    combatCamTarget = duelMid + Vec3(0f, 0.72f, 0f)
 
-                    if (desiredShot == SHOT_SPECTATOR) {
-                        val specSq = findBestSpectatorSquare(snap, anim, duelMid)
-                        if (specSq != null) {
-                            val specW = Math3D.boardToWorld(specSq)
-                            val toDuel = (duelMid - specW).let { v ->
-                                val flat = Vec3(v.x, 0f, v.z)
-                                if (flat.length() > 0.05f) flat.normalized() else Vec3(0f, 0f, -1f)
-                            }
-                            val sPerpA = Vec3(-toDuel.z, 0f, toDuel.x)
-                            val sPerpB = Vec3(toDuel.z, 0f, -toDuel.x)
-                            val sSide = if ((specW + sPerpA).length() <= (specW + sPerpB).length()) sPerpA else sPerpB
-                            val rawSpecEye = specW + toDuel * 1.85f + sSide * 1.15f + Vec3(0f, 1.22f, 0f)
-                            spectatorCamEye = Vec3(
-                                rawSpecEye.x.coerceIn(-5.25f, 5.25f),
-                                rawSpecEye.y,
-                                rawSpecEye.z.coerceIn(-5.45f, 5.45f)
+                    when (desiredShot) {
+                        SHOT_COMBAT_DUEL -> {
+                            // Shot 1: Wide clear side-profile two-shot showing both fighters drawing weapons, pushing smoothly in
+                            combatShotStartEye = clampCameraToArena(
+                                duelMid + clearSide * 2.85f + duelAxis * 0.25f + Vec3(0f, 1.56f, 0f)
                             )
-                            spectatorCamTarget = specW + Vec3(0f, 0.70f, 0f)
-                            currentCamEye = spectatorCamEye
-                            currentCamTarget = spectatorCamTarget
-                        } else {
-                            currentCamEye = combatCamEye
+                            combatShotEndEye = clampCameraToArena(
+                                duelMid + clearSide * 2.48f - duelAxis * 0.22f + Vec3(0f, 1.42f, 0f)
+                            )
+                            currentCamEye = combatShotStartEye
                             currentCamTarget = combatCamTarget
                         }
-                    } else {
-                        currentCamEye = combatCamEye
-                        currentCamTarget = combatCamTarget
+
+                        SHOT_SPECTATOR -> {
+                            // Shot 2: Unobstructed 3/4 reaction shot of a waiting piece watching the battle with wooden eyes
+                            val specSq = findBestSpectatorSquare(snap, anim, duelMid)
+                            if (specSq != null) {
+                                val specW = Math3D.boardToWorld(specSq)
+                                val toDuel = (duelMid - specW).let { v ->
+                                    val flat = Vec3(v.x, 0f, v.z)
+                                    if (flat.length() > 0.05f) flat.normalized() else Vec3(0f, 0f, -1f)
+                                }
+                                val sPerpA = Vec3(-toDuel.z, 0f, toDuel.x)
+                                val sPerpB = Vec3(toDuel.z, 0f, -toDuel.x)
+                                spectatorCamTarget = specW + Vec3(0f, 0.72f, 0f)
+                                val scA = clampCameraToArena(specW + toDuel * 1.65f + sPerpA * 1.40f + Vec3(0f, 1.38f, 0f))
+                                val scB = clampCameraToArena(specW + toDuel * 1.65f + sPerpB * 1.40f + Vec3(0f, 1.38f, 0f))
+                                val sSide = if (
+                                    computeOcclusionScore(scA, spectatorCamTarget, snap, specSq, anim.capturedSquare) <=
+                                    computeOcclusionScore(scB, spectatorCamTarget, snap, specSq, anim.capturedSquare)
+                                ) sPerpA else sPerpB
+
+                                spectatorShotStartEye = clampCameraToArena(specW + toDuel * 1.72f + sSide * 1.45f + Vec3(0f, 1.42f, 0f))
+                                spectatorShotEndEye = clampCameraToArena(specW + toDuel * 1.50f + sSide * 1.18f + Vec3(0f, 1.30f, 0f))
+                                currentCamEye = spectatorShotStartEye
+                                currentCamTarget = spectatorCamTarget
+                            } else {
+                                combatShotStartEye = clampCameraToArena(duelMid + clearSide * 2.55f + Vec3(0f, 1.48f, 0f))
+                                combatShotEndEye = clampCameraToArena(duelMid + clearSide * 2.35f + Vec3(0f, 1.40f, 0f))
+                                currentCamEye = combatShotStartEye
+                                currentCamTarget = combatCamTarget
+                            }
+                        }
+
+                        else -> {
+                            // Shot 3 (SHOT_COMBAT_FINISH): Distinct heroic reverse/angled close-up favoring the attacker's winning strike!
+                            val heroA = clampCameraToArena(duelMid + clearSide * 2.05f - duelAxis * 1.20f + Vec3(0f, 1.44f, 0f))
+                            val heroB = clampCameraToArena(duelMid - clearSide * 2.05f - duelAxis * 1.20f + Vec3(0f, 1.44f, 0f))
+                            val heroSide = if (
+                                computeOcclusionScore(heroA, combatCamTarget, snap, anim.move.from, anim.capturedSquare) <=
+                                computeOcclusionScore(heroB, combatCamTarget, snap, anim.move.from, anim.capturedSquare) + 0.35f
+                            ) clearSide else clearSide * -1f
+
+                            combatShotStartEye = clampCameraToArena(
+                                duelMid + heroSide * 2.20f - duelAxis * 1.22f + Vec3(0f, 1.48f, 0f)
+                            )
+                            combatShotEndEye = clampCameraToArena(
+                                duelMid + heroSide * 1.92f - duelAxis * 0.92f + Vec3(0f, 1.32f, 0f)
+                            )
+                            currentCamEye = combatShotStartEye
+                            currentCamTarget = combatCamTarget
+                        }
                     }
                     return
                 }
@@ -476,22 +882,35 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
                     return
                 }
 
-                if (desiredShot == SHOT_SPECTATOR) {
-                    currentCamEye = spectatorCamEye
-                    currentCamTarget = spectatorCamTarget
-                } else {
-                    // Subtle impact micro-shake right on the decisive winning blow (0.72..0.86)
-                    val shake = if (combatT in 0.72f..0.86f) {
-                        val s = sin(((combatT - 0.72f) / 0.14f) * PI.toFloat())
-                        sin(combatT * 190f) * 0.045f * s
-                    } else {
-                        0f
+                when (desiredShot) {
+                    SHOT_COMBAT_DUEL -> {
+                        val subT = Math3D.smoothstep((combatT / 0.36f).coerceIn(0f, 1f))
+                        currentCamEye = Math3D.lerpVec3(combatShotStartEye, combatShotEndEye, subT)
+                        currentCamTarget = combatCamTarget
                     }
-                    currentCamEye = combatCamEye + Vec3(shake, abs(shake) * 0.6f, -shake)
-                    currentCamTarget = combatCamTarget
+
+                    SHOT_SPECTATOR -> {
+                        val subT = Math3D.smoothstep(((combatT - 0.36f) / 0.28f).coerceIn(0f, 1f))
+                        currentCamEye = Math3D.lerpVec3(spectatorShotStartEye, spectatorShotEndEye, subT)
+                        currentCamTarget = spectatorCamTarget
+                    }
+
+                    else -> {
+                        val subT = Math3D.smoothstep(((combatT - 0.64f) / 0.36f).coerceIn(0f, 1f))
+                        val baseEye = Math3D.lerpVec3(combatShotStartEye, combatShotEndEye, subT)
+                        // Crisp damped impact micro-shake right on the decisive strike (0.72..0.88)
+                        val shake = if (combatT in 0.72f..0.88f) {
+                            val env = sin(((combatT - 0.72f) / 0.16f) * PI.toFloat())
+                            sin(combatT * 175f) * 0.042f * env
+                        } else {
+                            0f
+                        }
+                        currentCamEye = baseEye + Vec3(shake, abs(shake) * 0.5f, -shake * 0.8f)
+                        currentCamTarget = combatCamTarget
+                    }
                 }
             } else {
-                // Post-combat: hold close-up while loser transforms to regular piece, then widen as kingdom watches them fly to the side!
+                // Phase 5 (Sideline Farewell): hold smooth close-up during classic piece transform, then sweep wide as kingdom watches!
                 if (userCameraTouchSeq != animStartTouchSeq) {
                     val followRate = (dtSec * 8.0f).coerceIn(0.10f, 1f)
                     currentCamEye = Math3D.lerpVec3(currentCamEye, orbitEye, followRate)
@@ -499,33 +918,41 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
                     return
                 }
                 val postT = ((elapsedMs - anim.sidelineStartMs).toFloat() / anim.sidelineDurationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                if (postT < 0.38f) {
-                    currentCamEye = combatCamEye
-                    currentCamTarget = Math3D.lerpVec3(combatCamTarget, defenderW + Vec3(0f, 0.52f, 0f), (dtSec * 6f).coerceIn(0.08f, 1f))
+                val capturedPiece = anim.capturedPiece!!
+                val existingCount = if (capturedPiece.color == PieceColor.BLACK) snap.capturedByWhite.size else snap.capturedByBlack.size
+                val sidelineSlot = capturedSlotWorldPos(capturedPiece.color, existingCount)
+
+                if (postT < 0.34f) {
+                    val transformT = Math3D.smoothstep((postT / 0.34f).coerceIn(0f, 1f))
+                    val pullBack = combatShotEndEye + Vec3(0f, 0.24f * transformT, 0f)
+                    currentCamEye = Math3D.lerpVec3(currentCamEye, pullBack, (dtSec * 5.5f).coerceIn(0.08f, 1f))
+                    currentCamTarget = Math3D.lerpVec3(currentCamTarget, defenderW + Vec3(0f, 0.56f, 0f), (dtSec * 6f).coerceIn(0.08f, 1f))
                 } else {
-                    val widenT = Math3D.smoothstep(((postT - 0.38f) / 0.62f).coerceIn(0f, 1f))
-                    val capturedPiece = anim.capturedPiece!!
-                    val existingCount = if (capturedPiece.color == PieceColor.BLACK) snap.capturedByWhite.size else snap.capturedByBlack.size
-                    val sidelineSlot = capturedSlotWorldPos(capturedPiece.color, existingCount)
-                    val wideTarget = Math3D.lerpVec3(sidelineSlot + Vec3(0f, 0.42f, 0f), orbitTarget, 0.50f)
-                    currentCamEye = Math3D.lerpVec3(combatCamEye, orbitEye, widenT)
-                    currentCamTarget = Math3D.lerpVec3(defenderW + Vec3(0f, 0.52f, 0f), wideTarget, widenT)
+                    val widenT = Math3D.easeInOutCubic(((postT - 0.34f) / 0.66f).coerceIn(0f, 1f))
+                    val arcPos = Math3D.lerpVec3(defenderW, sidelineSlot, widenT) + Vec3(0f, sin(widenT * PI.toFloat()) * 1.45f + 0.32f, 0f)
+                    val farewellTarget = Math3D.lerpVec3(arcPos, orbitTarget, 0.42f + widenT * 0.58f)
+                    currentCamEye = Math3D.lerpVec3(combatShotEndEye + Vec3(0f, 0.24f, 0f), orbitEye, widenT)
+                    currentCamTarget = Math3D.lerpVec3(defenderW + Vec3(0f, 0.56f, 0f), farewellTarget, widenT)
                 }
             }
             return
         }
 
-        // === PHASE 2 & 3: POLITE BOW/KNEEL + WALK PHASE (Spawn behind piece, NOT locked!) ===
+        // === PHASE 2 & 3: POLITE BOW/KNEEL + WALK PHASE (Smooth glide behind piece — zero jumpcut!) ===
+        val travelDir = (toW - fromW).let { v ->
+            val flat = Vec3(v.x, 0f, v.z)
+            if (flat.length() > 0.01f) flat.normalized() else Vec3(0f, 0f, -1f)
+        }
+        val followOffset = walkSpawnEye - fromW
+        val desiredFollowEye = clampCameraToArena(movingWorldPos + followOffset)
+        val desiredFollowTarget = movingWorldPos + Vec3(0f, 0.68f, 0f) + travelDir * 0.22f
+
         if (activeCameraShotId != SHOT_WALK_SPAWN) {
             activeCameraShotId = SHOT_WALK_SPAWN
             animStartTouchSeq = userCameraTouchSeq
-            currentCamEye = walkSpawnEye
-            currentCamTarget = Math3D.lerpVec3(
-                fromW + Vec3(0f, 0.72f, 0f),
-                toW + Vec3(0f, 0.48f, 0f),
-                0.22f
-            )
-            return
+            walkCamEntryStartEye = currentCamEye
+            walkCamEntryStartTarget = currentCamTarget
+            walkCamEntryElapsedSec = 0f
         }
 
         if (userCameraTouchSeq != animStartTouchSeq) {
@@ -533,15 +960,100 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
             currentCamEye = Math3D.lerpVec3(currentCamEye, orbitEye, followRate)
             currentCamTarget = Math3D.lerpVec3(currentCamTarget, orbitTarget, followRate)
         } else {
-            // Stay planted at spawned vantage behind piece (not locked moving with it!) while gently watching it bow & stride forward
-            currentCamEye = walkSpawnEye
-            val lookPoint = movingWorldPos + Vec3(0f, 0.68f, 0f)
-            currentCamTarget = Math3D.lerpVec3(currentCamTarget, lookPoint, (dtSec * 7.5f).coerceIn(0.10f, 1f))
+            walkCamEntryElapsedSec += dtSec
+            if (walkCamEntryElapsedSec < 0.45f) {
+                val p = Math3D.easeInOutCubic((walkCamEntryElapsedSec / 0.45f).coerceIn(0f, 1f))
+                currentCamEye = Math3D.lerpVec3(walkCamEntryStartEye, desiredFollowEye, p)
+                currentCamTarget = Math3D.lerpVec3(walkCamEntryStartTarget, desiredFollowTarget, p)
+            } else {
+                // Smoothly follow behind the walking piece all the way into its destination field!
+                val followRate = (dtSec * 5.2f).coerceIn(0.06f, 1f)
+                currentCamEye = Math3D.lerpVec3(currentCamEye, desiredFollowEye, followRate)
+                currentCamTarget = Math3D.lerpVec3(currentCamTarget, desiredFollowTarget, (dtSec * 7.2f).coerceIn(0.08f, 1f))
+            }
         }
     }
 
+    private fun sphericalEye(yawDeg: Float, pitchDeg: Float, dist: Float, yLift: Float): Vec3 {
+        val yawRad = Math.toRadians(yawDeg.toDouble()).toFloat()
+        val pitchRad = Math.toRadians(pitchDeg.toDouble()).toFloat()
+        val horiz = dist * cos(pitchRad)
+        return Vec3(
+            x = sin(yawRad) * horiz,
+            y = (dist * sin(pitchRad) + yLift).coerceAtLeast(0.55f),
+            z = cos(yawRad) * horiz
+        )
+    }
+
+    private fun clampCameraToArena(raw: Vec3): Vec3 {
+        val cx = raw.x.coerceIn(-5.30f, 5.30f)
+        val cz = raw.z.coerceIn(-5.55f, 5.55f)
+        val shift = abs(raw.x - cx) + abs(raw.z - cz)
+        return Vec3(cx, (raw.y + (shift * 0.18f).coerceAtMost(0.45f)).coerceAtLeast(1.10f), cz)
+    }
+
     /**
-     * Picks the best waiting piece on the board to star in the Combat Mode spectator reaction shot.
+     * Scores how obstructed the sightline from [eye] to [target] is by other standing chess pieces
+     * so cinematic Combat Mode, Spectator, and King shots stay crystal-clear and never clip into pieces.
+     */
+    private fun computeOcclusionScore(
+        eye: Vec3,
+        target: Vec3,
+        snap: Chess3DSnapshot,
+        excludeA: Square?,
+        excludeB: Square?
+    ): Float {
+        val seg = target - eye
+        val segLenSq = (seg.x * seg.x + seg.z * seg.z).coerceAtLeast(0.001f)
+        var score = 0f
+
+        for (sq in snap.pieces.keys) {
+            if (sq == excludeA || sq == excludeB) continue
+            val pw = Math3D.boardToWorld(sq)
+            val dx = pw.x - eye.x
+            val dz = pw.z - eye.z
+            val t = ((dx * seg.x + dz * seg.z) / segLenSq).coerceIn(0f, 1f)
+            // Pieces near the camera lens or directly along the ray block the shot most
+            if (t in 0.0f..0.92f) {
+                val closestX = eye.x + seg.x * t
+                val closestZ = eye.z + seg.z * t
+                val perpDist = sqrt((pw.x - closestX) * (pw.x - closestX) + (pw.z - closestZ) * (pw.z - closestZ))
+                if (perpDist < 0.78f) {
+                    val nearCameraWeight = 1.6f - t * 0.9f
+                    score += (0.78f - perpDist) * 3.5f * nearCameraWeight
+                }
+            }
+            val camDist = sqrt(dx * dx + dz * dz)
+            if (camDist < 0.95f) {
+                score += (0.95f - camDist) * 4.0f
+            }
+        }
+
+        // Mild preference to stay comfortably inside the cobblestone arena
+        if (abs(eye.x) > 4.95f) score += (abs(eye.x) - 4.95f) * 1.1f
+        if (abs(eye.z) > 5.15f) score += (abs(eye.z) - 5.15f) * 1.1f
+        return score
+    }
+
+    private fun pickClearCombatSide(
+        duelMid: Vec3,
+        duelAxis: Vec3,
+        snap: Chess3DSnapshot,
+        excludeA: Square?,
+        excludeB: Square?
+    ): Vec3 {
+        val perpA = Vec3(-duelAxis.z, 0f, duelAxis.x)
+        val perpB = Vec3(duelAxis.z, 0f, -duelAxis.x)
+        val target = duelMid + Vec3(0f, 0.72f, 0f)
+        val eyeA = clampCameraToArena(duelMid + perpA * 2.65f + Vec3(0f, 1.50f, 0f))
+        val eyeB = clampCameraToArena(duelMid + perpB * 2.65f + Vec3(0f, 1.50f, 0f))
+        val scoreA = computeOcclusionScore(eyeA, target, snap, excludeA, excludeB)
+        val scoreB = computeOcclusionScore(eyeB, target, snap, excludeA, excludeB)
+        return if (scoreA <= scoreB) perpA else perpB
+    }
+
+    /**
+     * Picks the best clearly visible waiting piece on the board to star in the Combat Mode spectator reaction shot.
      */
     private fun findBestSpectatorSquare(snap: Chess3DSnapshot, anim: PieceWalkAnimation, duelMid: Vec3): Square? {
         var bestSq: Square? = null
@@ -550,11 +1062,23 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
             if (sq == anim.move.from || sq == anim.capturedSquare) continue
             val w = Math3D.boardToWorld(sq)
             val dist = (w - duelMid).length()
-            if (dist < 1.15f) continue // Avoid overlapping the duelists themselves
-            // Slight preference for mid-range spectators (1.6..4.2 units away) and for the defender's worried kingdom!
-            val distPenalty = abs(dist - 2.4f)
+            if (dist < 1.35f) continue // Avoid overlapping the duelists themselves
+            val toDuel = (duelMid - w).let { v ->
+                val flat = Vec3(v.x, 0f, v.z)
+                if (flat.length() > 0.05f) flat.normalized() else Vec3(0f, 0f, -1f)
+            }
+            val sPerp = Vec3(-toDuel.z, 0f, toDuel.x)
+            val eyeA = clampCameraToArena(w + toDuel * 1.65f + sPerp * 1.40f + Vec3(0f, 1.38f, 0f))
+            val eyeB = clampCameraToArena(w + toDuel * 1.65f - sPerp * 1.40f + Vec3(0f, 1.38f, 0f))
+            val specTarget = w + Vec3(0f, 0.72f, 0f)
+            val minOcc = minOf(
+                computeOcclusionScore(eyeA, specTarget, snap, sq, anim.capturedSquare),
+                computeOcclusionScore(eyeB, specTarget, snap, sq, anim.capturedSquare)
+            )
+            // Prefer mid-range unobstructed spectators and slightly favor the defender's worried kingdom!
+            val distPenalty = abs(dist - 2.6f) * 0.65f
             val kingdomBonus = if (anim.capturedPiece != null && piece.color == anim.capturedPiece.color) -0.45f else 0f
-            val score = distPenalty + kingdomBonus
+            val score = distPenalty + kingdomBonus + minOcc * 1.25f
             if (score < bestScore) {
                 bestScore = score
                 bestSq = sq
@@ -564,67 +1088,65 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
         return snap.pieces.keys.firstOrNull { it != anim.move.from && it != anim.capturedSquare }
     }
 
-    private fun computeKnightCorner(from: Square, to: Square): Vec3 {
-        val cornerSquare = if (abs(to.row - from.row) > abs(to.col - from.col)) {
-            Square(to.row, from.col)
-        } else {
-            Square(from.row, to.col)
-        }
-        return Math3D.boardToWorld(cornerSquare)
-    }
-
     /**
      * Where an attacking warrior stops right in front of the defending warrior to fight in Combat Mode.
      */
     private fun computeCombatStandPosition(anim: PieceWalkAnimation): Vec3 {
         val defenderSq = anim.capturedSquare ?: anim.move.to
         val defenderW = Math3D.boardToWorld(defenderSq)
-        val approachOrigin = if (anim.piece.type == PieceType.KNIGHT) {
-            computeKnightCorner(anim.move.from, anim.move.to)
-        } else {
-            Math3D.boardToWorld(anim.move.from)
-        }
+        val approachOrigin = Math3D.boardToWorld(anim.move.from)
         val approachDir = (defenderW - approachOrigin).let { v ->
             if (v.length() > 0.01f) v.normalized() else Vec3(0f, 0f, -1f)
         }
         val standDist = if (anim.piece.type == PieceType.KNIGHT || anim.capturedPiece?.type == PieceType.KNIGHT) {
-            0.78f
+            1.02f
         } else {
-            0.64f
+            0.86f
         }
         return defenderW - approachDir * standDist
     }
 
     /**
      * Computes a piece's grounded position on the board surface (y = 0) at progress [t].
-     * Knights ride smoothly along an L-shaped ground curve instead of jumping through the air,
-     * and all other pieces walk straight across the board with feet firmly on the tiles.
+     * - Knights gallop smoothly along the natural centerline corridor between squares (passing dead-center
+     *   at 0.45 units from both flanking pawns so they part gracefully without pushing neighbors!).
+     * - Castling Kings gently curve forward while their Castling Rook curves behind so they never clip!
      */
-    private fun computeGroundWalkPoint(from: Square, to: Square, pieceType: PieceType, t: Float): Vec3 {
+    private fun computeGroundWalkPoint(
+        from: Square,
+        to: Square,
+        pieceType: PieceType,
+        t: Float,
+        isCastlingMove: Boolean = false,
+        pieceColor: PieceColor = PieceColor.WHITE
+    ): Vec3 {
         val fromW = Math3D.boardToWorld(from)
         val toW = Math3D.boardToWorld(to)
         val clamped = t.coerceIn(0f, 1f)
-        if (pieceType != PieceType.KNIGHT) {
-            return Math3D.lerpVec3(fromW, toW, clamped)
+        val base = Math3D.lerpVec3(fromW, toW, clamped)
+        if (isCastlingMove && pieceType == PieceType.KING) {
+            val forwardZ = if (pieceColor == PieceColor.WHITE) -0.34f else 0.34f
+            return base + Vec3(0f, 0f, sin(clamped * PI.toFloat()) * forwardZ)
         }
-        val corner = computeKnightCorner(from, to)
-        val u = 1f - clamped
-        val x = u * u * fromW.x + 2f * u * clamped * corner.x + clamped * clamped * toW.x
-        val z = u * u * fromW.z + 2f * u * clamped * corner.z + clamped * clamped * toW.z
-        return Vec3(x, 0f, z)
+        return base
     }
 
-    private fun computeWalkPointToTarget(from: Square, destWorld: Vec3, pieceType: PieceType, toSquare: Square, t: Float): Vec3 {
+    private fun computeWalkPointToTarget(
+        from: Square,
+        destWorld: Vec3,
+        pieceType: PieceType,
+        t: Float,
+        isCastlingMove: Boolean = false,
+        pieceColor: PieceColor = PieceColor.WHITE
+    ): Vec3 {
         val fromW = Math3D.boardToWorld(from)
         val clamped = t.coerceIn(0f, 1f)
-        if (pieceType != PieceType.KNIGHT) {
-            return Math3D.lerpVec3(fromW, destWorld, clamped)
+        val base = Math3D.lerpVec3(fromW, destWorld, clamped)
+        if (isCastlingMove && pieceType == PieceType.KING) {
+            val forwardZ = if (pieceColor == PieceColor.WHITE) -0.34f else 0.34f
+            return base + Vec3(0f, 0f, sin(clamped * PI.toFloat()) * forwardZ)
         }
-        val corner = computeKnightCorner(from, toSquare)
-        val u = 1f - clamped
-        val x = u * u * fromW.x + 2f * u * clamped * corner.x + clamped * clamped * destWorld.x
-        val z = u * u * fromW.z + 2f * u * clamped * corner.z + clamped * clamped * destWorld.z
-        return Vec3(x, 0f, z)
+        return base
     }
 
     private fun computeAttackerWorldPosition(anim: PieceWalkAnimation, elapsedMs: Long): Vec3 {
@@ -634,33 +1156,42 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
             return fromW
         }
         val walkElapsed = (elapsedMs - anim.walkStartMs).coerceAtLeast(0L)
+        val toW = Math3D.boardToWorld(anim.move.to)
+        val isCastling = anim.move.isCastleKingside || anim.move.isCastleQueenside
         if (!anim.isCaptureDuel) {
+            if (elapsedMs >= anim.walkEndMs) return toW
             val walkT = (walkElapsed.toFloat() / anim.walkDurationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-            return computeGroundWalkPoint(anim.move.from, anim.move.to, anim.piece.type, Math3D.easeInOutCubic(walkT))
+            return computeGroundWalkPoint(
+                from = anim.move.from,
+                to = anim.move.to,
+                pieceType = anim.piece.type,
+                t = Math3D.easeInOutCubic(walkT),
+                isCastlingMove = isCastling,
+                pieceColor = anim.piece.color
+            )
         }
         val standPos = computeCombatStandPosition(anim)
-        val toW = Math3D.boardToWorld(anim.move.to)
         return when {
             elapsedMs < anim.combatStartMs -> {
                 val walkT = (walkElapsed.toFloat() / anim.walkDurationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                computeWalkPointToTarget(anim.move.from, standPos, anim.piece.type, anim.move.to, Math3D.easeInOutCubic(walkT))
+                computeWalkPointToTarget(anim.move.from, standPos, anim.piece.type, Math3D.easeInOutCubic(walkT))
             }
             elapsedMs < anim.sidelineStartMs -> {
-                // During Combat Mode, lunge forward right on the decisive winning blow (0.64..0.92)!
+                // During Combat Mode, crisp controlled lunge so weapons clash without torsos ever clipping!
                 val combatT = ((elapsedMs - anim.combatStartMs).toFloat() / anim.combatDurationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
                 val defenderW = Math3D.boardToWorld(anim.capturedSquare!!)
                 val duelDir = (defenderW - standPos).let { v ->
                     if (v.length() > 0.01f) v.normalized() else Vec3(0f, 0f, -1f)
                 }
                 val lunge = if (combatT in 0.64f..0.92f) {
-                    sin(((combatT - 0.64f) / 0.28f) * PI.toFloat()) * 0.20f
+                    sin(((combatT - 0.64f) / 0.28f) * PI.toFloat()) * 0.12f
                 } else {
                     0f
                 }
                 standPos + duelDir * lunge
             }
             else -> {
-                // Victor steps forward onto the conquered square while the loser transforms & leaves!
+                // Victor steps smoothly forward onto the conquered square while the loser transforms & leaves!
                 val postT = ((elapsedMs - anim.sidelineStartMs).toFloat() / anim.sidelineDurationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
                 val stepT = Math3D.easeInOutCubic(((postT - 0.18f) / 0.44f).coerceIn(0f, 1f))
                 Math3D.lerpVec3(standPos, toW, stepT)
@@ -670,10 +1201,11 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
 
     private fun computeWalkHeadingYaw(anim: PieceWalkAnimation, walkT: Float): Float {
         val targetWorld = if (anim.isCaptureDuel) computeCombatStandPosition(anim) else Math3D.boardToWorld(anim.move.to)
+        val isCastling = anim.move.isCastleKingside || anim.move.isCastleQueenside
         val t0 = (walkT - 0.02f).coerceAtLeast(0f)
         val t1 = (walkT + 0.02f).coerceAtMost(1f)
-        val p0 = computeWalkPointToTarget(anim.move.from, targetWorld, anim.piece.type, anim.move.to, t0)
-        val p1 = computeWalkPointToTarget(anim.move.from, targetWorld, anim.piece.type, anim.move.to, t1)
+        val p0 = computeWalkPointToTarget(anim.move.from, targetWorld, anim.piece.type, t0, isCastling, anim.piece.color)
+        val p1 = computeWalkPointToTarget(anim.move.from, targetWorld, anim.piece.type, t1, isCastling, anim.piece.color)
         return Math3D.yawDegreesToward(p0, p1)
     }
 
@@ -695,6 +1227,84 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
             val z = -3.15f + row * 0.90f
             Vec3(x, SIDELINE_SURFACE_Y, z)
         }
+    }
+
+    /**
+     * Renders a luminous royal twilight sky above the medieval kingdom with a glowing harvest moon,
+     * gently drifting illuminated cloud clusters, and twinkling stars so the Home Screen floats in the sky!
+     */
+    private fun drawMedievalSky(timeSec: Float) {
+        // Glowing royal harvest moon & soft atmospheric halo in the upper-right forward sky
+        val moonX = 13.8f
+        val moonY = 16.4f
+        val moonZ = -26.0f
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, moonX, moonY, moonZ)
+        Matrix.scaleM(modelMatrix, 0, 2.35f, 2.35f, 2.35f)
+        drawMesh(sphereMesh, 1.0f, 0.94f, 0.76f, 0.98f, emissive = 0.96f, shininess = 8f)
+
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, moonX, moonY, moonZ)
+        Matrix.scaleM(modelMatrix, 0, 3.70f, 3.70f, 3.70f)
+        drawMesh(sphereMesh, 0.98f, 0.86f, 0.56f, 0.16f, emissive = 0.85f, shininess = 4f)
+
+        // 16 soft billowing medieval clouds drifting smoothly across the straight-forward sky & around the kingdom
+        for (i in 0 until 16) {
+            val baseAngle = (i * (2.0 * PI / 16.0)).toFloat() + timeSec * (0.014f + (i % 3) * 0.004f)
+            val radius = 22.5f + (i % 4) * 3.6f
+            val cx = sin(baseAngle) * radius
+            val cz = cos(baseAngle) * radius
+            val cy = 8.4f + (i % 4) * 2.35f + sin(timeSec * 0.4f + i) * 0.22f
+            val puffScale = 1.48f + (i % 3) * 0.36f
+
+            val cloudR = 0.52f + (i % 2) * 0.08f
+            val cloudG = 0.58f + (i % 2) * 0.06f
+            val cloudB = 0.76f + (i % 2) * 0.04f
+
+            // Center puff + two flanking cloud puffs
+            drawSkyCloudPuff(cx, cy, cz, 2.75f * puffScale, 0.84f * puffScale, 1.70f * puffScale, cloudR, cloudG, cloudB, 0.42f)
+            val tx = cos(baseAngle)
+            val tz = -sin(baseAngle)
+            drawSkyCloudPuff(cx + tx * 1.90f * puffScale, cy - 0.16f, cz + tz * 1.90f * puffScale, 1.90f * puffScale, 0.66f * puffScale, 1.32f * puffScale, cloudR, cloudG, cloudB, 0.36f)
+            drawSkyCloudPuff(cx - tx * 1.80f * puffScale, cy - 0.12f, cz - tz * 1.80f * puffScale, 1.80f * puffScale, 0.64f * puffScale, 1.28f * puffScale, cloudR, cloudG, cloudB, 0.36f)
+        }
+
+        // 44 twinkling golden & silver stars across the open forward sky dome
+        for (i in 0 until 44) {
+            val az = (i * 2.39996f) // golden angle distribution around 360°
+            val radius = 22.0f + (i % 5) * 4.5f
+            val sx = sin(az) * radius
+            val sz = cos(az) * radius
+            val sy = 8.8f + (i % 7) * 2.45f
+            val twinkle = 0.65f + 0.35f * sin(timeSec * (2.2f + (i % 4) * 0.7f) + i * 1.9f)
+            val starSize = (0.12f + (i % 3) * 0.05f) * twinkle
+
+            val isGold = i % 3 == 0
+            Matrix.setIdentityM(modelMatrix, 0)
+            Matrix.translateM(modelMatrix, 0, sx, sy, sz)
+            Matrix.scaleM(modelMatrix, 0, starSize, starSize, starSize)
+            drawMesh(
+                sphereMesh,
+                r = if (isGold) 1.0f else 0.86f,
+                g = if (isGold) 0.90f else 0.93f,
+                b = if (isGold) 0.58f else 1.0f,
+                a = 0.90f * twinkle,
+                emissive = 0.98f,
+                shininess = 8f
+            )
+        }
+    }
+
+    private fun drawSkyCloudPuff(
+        x: Float, y: Float, z: Float,
+        sx: Float, sy: Float, sz: Float,
+        r: Float, g: Float, b: Float,
+        alpha: Float
+    ) {
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, x, y, z)
+        Matrix.scaleM(modelMatrix, 0, sx, sy, sz)
+        drawMesh(sphereMesh, r, g, b, alpha, emissive = 0.38f, shininess = 4f)
     }
 
     /**
@@ -818,6 +1428,118 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
         drawCastleWatchtower(13.8f, groundY, -13.8f, height = 3.8f, radiusScale = 1.35f, stone = wallStone, roof = darkSpire, banner = darkBanner, bannerWave = bannerWave, windowGlow = warmWindow)
         drawCastleWatchtower(-13.8f, groundY, 13.8f, height = 3.8f, radiusScale = 1.35f, stone = wallStone, roof = royalRoof, banner = royalBanner, bannerWave = bannerWave, windowGlow = warmWindow)
         drawCastleWatchtower(13.8f, groundY, 13.8f, height = 3.8f, radiusScale = 1.35f, stone = wallStone, roof = royalRoof, banner = royalBanner, bannerWave = bannerWave, windowGlow = warmWindow)
+
+        // 9. Roaming Town Peasants & Off-Duty Chess Pieces living freely around the kingdom!
+        drawRoamingTownPeasants(groundY, timeSec)
+    }
+
+    /**
+     * Draws off-duty chess-piece villagers & peasants roaming freely along the avenues,
+     * fountain plaza, market stalls, and castle gates while not risking their lives on the board!
+     */
+    private fun drawRoamingTownPeasants(groundY: Float, timeSec: Float) {
+        val bootColor = ColorRgb(0.24f, 0.16f, 0.11f)
+        for (idx in townPeasants.indices) {
+            val p = townPeasants[idx]
+            val pts = p.waypoints
+            if (pts.size < 2) continue
+
+            // Compute loop segment lengths & current position with natural village stroll pauses
+            val segCount = pts.size
+            val cycleSec = 14.0f / p.speed
+            val u = ((timeSec + p.phaseOffset) % cycleSec) / cycleSec
+            val segFloat = u * segCount
+            val segIdx = segFloat.toInt().coerceIn(0, segCount - 1)
+            val rawLocal = segFloat - segIdx
+            // Spend 22% of each waypoint pausing to chat/browse, 78% strolling smoothly!
+            val isPaused = rawLocal < 0.22f
+            val moveT = if (isPaused) 0f else Math3D.smoothstep(((rawLocal - 0.22f) / 0.78f).coerceIn(0f, 1f))
+
+            val a = pts[segIdx]
+            val b = pts[(segIdx + 1) % segCount]
+            val pos = Math3D.lerpVec3(a, b, moveT)
+            val baseYaw = Math3D.yawDegreesToward(a, b)
+            val yawDeg = if (isPaused) {
+                baseYaw + sin(timeSec * 1.9f + idx * 1.7f) * 24f
+            } else {
+                baseYaw
+            }
+
+            val pal = if (p.isWhite) whitePalette else blackPalette
+            val stride = if (isPaused) 0f else sin(timeSec * 8.2f + idx * 1.3f)
+            val bob = if (isPaused) sin(timeSec * 2.2f + idx) * 0.012f else abs(stride) * 0.042f
+
+            Matrix.setIdentityM(pieceRootMat, 0)
+            Matrix.translateM(pieceRootMat, 0, pos.x, groundY + bob, pos.z)
+            Matrix.rotateM(pieceRootMat, 0, yawDeg, 0f, 1f, 0f)
+            Matrix.scaleM(pieceRootMat, 0, p.scale, p.scale, p.scale)
+
+            if (p.role == 2) {
+                // Off-duty mounted village rider gently trotting through the boulevard!
+                val hoofSwing = stride * 24f
+                drawPart(pieceRootMat, boxMesh, 0f, 0.44f, 0f, 0.30f, 0.24f, 0.62f, pal.horseCoat, 1f, 0.05f, 22f)
+                drawPart(pieceRootMat, boxMesh, 0f, 0.64f, -0.32f, 0.16f, 0.24f, 0.18f, pal.horseCoat, 1f, 0.05f, 22f)
+                drawPart(pieceRootMat, boxMesh, 0f, 0.72f, -0.44f, 0.13f, 0.13f, 0.22f, pal.horseCoat, 1f, 0.05f, 22f)
+                // Four trotting horse legs
+                drawHingedLeg(pieceRootMat, -0.10f, 0.36f, -0.22f, hoofSwing, 0.07f, 0.34f, pal.horseCoat, bootColor)
+                drawHingedLeg(pieceRootMat, 0.10f, 0.36f, -0.22f, -hoofSwing, 0.07f, 0.34f, pal.horseCoat, bootColor)
+                drawHingedLeg(pieceRootMat, -0.10f, 0.36f, 0.22f, -hoofSwing, 0.07f, 0.34f, pal.horseCoat, bootColor)
+                drawHingedLeg(pieceRootMat, 0.10f, 0.36f, 0.22f, hoofSwing, 0.07f, 0.34f, pal.horseCoat, bootColor)
+                // Friendly village rider in saddle
+                drawPart(pieceRootMat, cylinderMesh, 0f, 0.72f, -0.02f, 0.20f, 0.30f, 0.18f, p.tunic, 1f, 0.06f, 20f)
+                drawPart(pieceRootMat, sphereMesh, 0f, 0.96f, -0.02f, 0.10f, 0.10f, 0.10f, pal.skin, 1f, 0.04f, 18f)
+                drawPart(pieceRootMat, coneMesh, 0f, 1.02f, -0.02f, 0.20f, 0.16f, 0.20f, p.hat, 1f, 0.08f, 26f)
+            } else {
+                // Grounded free-walking village peasant / off-duty chess townsfolk
+                val legSwing = stride * 28f
+                drawHingedLeg(pieceRootMat, -0.075f, 0.34f, 0f, legSwing, 0.08f, 0.32f, pal.leather, bootColor)
+                drawHingedLeg(pieceRootMat, 0.075f, 0.34f, 0f, -legSwing, 0.08f, 0.32f, pal.leather, bootColor)
+
+                // Tunic / peasant cloak
+                drawPart(pieceRootMat, robeConeMesh, 0f, 0.28f, 0f, 0.26f, 0.44f, 0.26f, p.tunic, 1f, 0.06f, 18f)
+                // Head
+                drawPart(pieceRootMat, sphereMesh, 0f, 0.80f, 0f, 0.11f, 0.11f, 0.11f, pal.skin, 1f, 0.04f, 16f)
+
+                // Role-specific charming headgear & village prop
+                when (p.role) {
+                    1 -> {
+                        // Off-duty guard kettle hat + lantern/parcel
+                        drawPart(pieceRootMat, cylinderMesh, 0f, 0.88f, 0f, 0.28f, 0.05f, 0.28f, pal.armor, 1f, 0.08f, 44f)
+                        drawPart(pieceRootMat, sphereMesh, 0f, 0.92f, 0f, 0.11f, 0.08f, 0.11f, pal.armor, 1f, 0.08f, 44f)
+                    }
+                    3 -> {
+                        // Village scholar / off-duty bishop hat + walking stick
+                        drawPart(pieceRootMat, coneMesh, 0f, 0.86f, 0f, 0.22f, 0.22f, 0.22f, p.hat, 1f, 0.08f, 24f)
+                    }
+                    else -> {
+                        // Cozy peasant straw/cloth cap + market basket on right side
+                        drawPart(pieceRootMat, cylinderMesh, 0f, 0.88f, 0f, 0.25f, 0.06f, 0.25f, p.hat, 1f, 0.06f, 16f)
+                        drawPart(pieceRootMat, boxMesh, 0.18f, 0.48f, -0.06f, 0.12f, 0.12f, 0.12f, ColorRgb(0.76f, 0.58f, 0.30f), 1f, 0.05f, 16f)
+                    }
+                }
+
+                // Swinging arms
+                val armSwing = -stride * 22f
+                drawPart(pieceRootMat, boxMesh, -0.17f, 0.56f + armSwing * 0.001f, 0f, 0.07f, 0.24f, 0.07f, p.tunic, 1f, 0.05f, 16f)
+                drawPart(pieceRootMat, boxMesh, 0.17f, 0.56f - armSwing * 0.001f, 0f, 0.07f, 0.24f, 0.07f, p.tunic, 1f, 0.05f, 16f)
+            }
+        }
+    }
+
+    private fun drawHingedLeg(
+        parent: FloatArray,
+        hipX: Float, hipY: Float, hipZ: Float,
+        pitchDeg: Float,
+        width: Float, length: Float,
+        legColor: ColorRgb,
+        bootColor: ColorRgb
+    ) {
+        Matrix.setIdentityM(partMat, 0)
+        Matrix.translateM(partMat, 0, hipX, hipY, hipZ)
+        Matrix.rotateM(partMat, 0, pitchDeg, 1f, 0f, 0f)
+        Matrix.multiplyMM(childMat, 0, parent, 0, partMat, 0)
+        drawPart(childMat, cylinderMesh, 0f, -length * 0.45f, 0f, width, length * 0.85f, width, legColor, 1f, 0.04f, 18f)
+        drawPart(childMat, boxMesh, 0f, -length * 0.90f, -0.02f, width * 1.15f, length * 0.22f, width * 1.45f, bootColor, 1f, 0.04f, 20f)
     }
 
     private fun drawWorldBox(
@@ -1211,6 +1933,317 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
     }
 
     /**
+     * Real-time crowd-avoidance & teammate space-making solver:
+     * - Teammates sense an approaching mover in real time (starting gently during Bow, opening wide during Walk)
+     * - Chooses the cleanest unobstructed lateral side (essential when a Knight rides over its own pawns!)
+     * - Runs 2 ripple separation passes so neighbors of a yielding piece ALSO step aside in real time
+     * - Smoothly walks every piece back to its square center with velocity-driven footwork once the path clears!
+     */
+    private fun pieceCollisionRadius(type: PieceType): Float = when (type) {
+        PieceType.PAWN -> 0.30f
+        PieceType.BISHOP -> 0.31f
+        PieceType.QUEEN -> 0.32f
+        PieceType.KING -> 0.32f
+        PieceType.ROOK -> 0.34f
+        PieceType.KNIGHT -> 0.39f
+    }
+
+    private fun updateRealTimePieceSpacing(
+        snap: Chess3DSnapshot,
+        anim: PieceWalkAnimation?,
+        inBowPhase: Boolean,
+        inWalkPhase: Boolean,
+        inCombatMode: Boolean,
+        inSidelinePhase: Boolean,
+        movingWorldPos: Vec3?,
+        animFromW: Vec3?,
+        animToW: Vec3?,
+        castlingRookSquares: Pair<Square, Square>?,
+        easedWalkT: Float,
+        dtSec: Float
+    ) {
+        pieceDesiredOffsets.clear()
+        pieceStandingBases.clear()
+        pieceStandingColors.clear()
+        pieceStandingTypes.clear()
+        activePieceIds.clear()
+
+        val currentAnimId = anim?.startTimeMs ?: -1L
+        if (currentAnimId != spacingTrackedAnimStartMs) {
+            spacingTrackedAnimStartMs = currentAnimId
+            pieceChosenYieldDir.clear()
+        }
+
+        // 1. Collect all standing pieces that participate in real-time spacing
+        for ((sq, piece) in snap.pieces) {
+            activePieceIds.add(piece.id)
+            if (anim != null && sq == anim.move.from) continue
+            if (castlingRookSquares != null && sq == castlingRookSquares.first) continue
+            if (anim != null && anim.capturedSquare == sq && (inCombatMode || inSidelinePhase)) continue
+
+            val basePos = Math3D.boardToWorld(sq, y = 0.04f)
+            pieceStandingBases[piece.id] = basePos
+            pieceStandingColors[piece.id] = piece.color
+            pieceStandingTypes[piece.id] = piece.type
+            pieceDesiredOffsets[piece.id] = Vec3(0f, 0f, 0f)
+        }
+
+        // Remove stale entries for captured/removed pieces
+        val staleIds = pieceYieldOffsets.keys.filter { it !in activePieceIds }
+        for (id in staleIds) {
+            pieceYieldOffsets.remove(id)
+            pieceYieldWalkPhase.remove(id)
+            pieceYieldSpeed.remove(id)
+            pieceChosenYieldDir.remove(id)
+            pieceRenderYaw.remove(id)
+        }
+
+        val capturedDefenderId = if (anim?.capturedSquare != null) snap.pieces[anim.capturedSquare]?.id else null
+
+        // 2. Precise lane-only avoidance: ONLY pieces actually inside or brushing the mover's lane step aside,
+        //    and only by the exact clean clearance needed — ZERO unnecessary domino shoving of neighbors!
+        val moverActive = anim != null && movingWorldPos != null && animFromW != null && animToW != null &&
+            (inBowPhase || inWalkPhase)
+        val moverRadius = if (anim != null) pieceCollisionRadius(anim.piece.type) else 0.32f
+        if (moverActive) {
+            val isKnight = anim.piece.type == PieceType.KNIGHT
+            val segDx = animToW.x - animFromW.x
+            val segDz = animToW.z - animFromW.z
+            val segLenSq = (segDx * segDx + segDz * segDz).coerceAtLeast(0.001f)
+            val liveRadius = if (isKnight) 2.25f else 1.85f
+            val phaseFactor = if (inBowPhase) 0.50f else 1.0f
+
+            for ((id, basePos) in pieceStandingBases) {
+                if (id == capturedDefenderId) continue
+
+                // Ignore pieces standing behind the starting square or beyond the destination square
+                val projT = ((basePos.x - animFromW.x) * segDx + (basePos.z - animFromW.z) * segDz) / segLenSq
+                if (projT < -0.06f || projT > 1.06f) continue
+
+                val selfRadius = pieceCollisionRadius(pieceStandingTypes[id] ?: PieceType.PAWN)
+                // Strictly below 1.00f grid spacing so adjacent-file bystanders NEVER get pushed!
+                val neededClearDist = (moverRadius + selfRadius + 0.14f).coerceAtMost(0.88f)
+                val triggerDist = (neededClearDist + 0.05f).coerceAtMost(0.93f)
+
+                val (segDist, rawSegPush) = Math3D.distanceAndPushAwayFromSegmentXZ(basePos, animFromW, animToW)
+                val liveVec = Vec3(basePos.x - movingWorldPos.x, 0f, basePos.z - movingWorldPos.z)
+                val liveDist = liveVec.length()
+
+                if (segDist < triggerDist && liveDist < liveRadius) {
+                    val pushDir = pieceChosenYieldDir.getOrPut(id) {
+                        chooseClearYieldDirection(id, basePos, animFromW, animToW, rawSegPush, segDist)
+                    }
+                    // Step ONLY the exact clearance needed so pieces glide cleanly into open space without hitting neighbors!
+                    val exactDeficit = (neededClearDist - segDist).coerceAtLeast(0.06f)
+                    val liveProximity = Math3D.smoothstep(((liveRadius - liveDist) / (liveRadius * 0.52f)).coerceIn(0f, 1f))
+                    val strength = exactDeficit * liveProximity * phaseFactor
+                    pieceDesiredOffsets[id] = clampBoardYield(basePos, Vec3(pushDir.x * strength, 0f, pushDir.z * strength))
+                }
+            }
+        }
+
+        // Castling Rook curves gently behind the back rank so it passes King cleanly without clipping
+        val castlingRookPos = if (castlingRookSquares != null && inWalkPhase) {
+            val rFrom = Math3D.boardToWorld(castlingRookSquares.first, y = 0.04f)
+            val rTo = Math3D.boardToWorld(castlingRookSquares.second, y = 0.04f)
+            val backZ = if (anim?.piece?.color == PieceColor.WHITE) 0.36f else -0.36f
+            Math3D.lerpVec3(rFrom, rTo, easedWalkT) + Vec3(0f, 0f, sin(easedWalkT * PI.toFloat()) * backZ)
+        } else null
+
+        // 3. Spring-integrate live positions smoothly toward desired yield offsets
+        val safeDt = dtSec.coerceIn(0.004f, 0.064f)
+        val prevLiveOffsets = HashMap<Int, Vec3>(activePieceIds.size)
+        for (id in activePieceIds) {
+            val prev = pieceYieldOffsets[id] ?: Vec3(0f, 0f, 0f)
+            prevLiveOffsets[id] = prev
+            val target = pieceDesiredOffsets[id] ?: Vec3(0f, 0f, 0f)
+            val steppingOut = target.length() > prev.length()
+            val springRate = if (steppingOut) 11.0f else 4.5f
+            val next = Math3D.lerpVec3(prev, target, (safeDt * springRate).coerceIn(0.06f, 1f))
+            pieceYieldOffsets[id] = if (next.length() < 0.003f && target.length() < 0.003f) Vec3(0f, 0f, 0f) else next
+        }
+
+        // 4. Clean non-penetration safety solver (6 passes with accurate physical radii so nobody clips OR shoves neighbors!)
+        val ids = pieceStandingBases.keys.toList()
+        repeat(6) {
+            if (moverActive) {
+                for (id in ids) {
+                    if (id == capturedDefenderId) continue
+                    val base = pieceStandingBases[id] ?: continue
+                    val off = pieceYieldOffsets[id] ?: Vec3(0f, 0f, 0f)
+                    val dx = (base.x + off.x) - movingWorldPos.x
+                    val dz = (base.z + off.z) - movingWorldPos.z
+                    val dist = sqrt(dx * dx + dz * dz)
+                    val minClear = moverRadius + pieceCollisionRadius(pieceStandingTypes[id] ?: PieceType.PAWN) + 0.08f
+                    if (dist < minClear) {
+                        val pushDir = pieceChosenYieldDir[id] ?: if (dist > 0.02f) Vec3(dx / dist, 0f, dz / dist) else Vec3(1f, 0f, 0f)
+                        val pushAmt = minClear - dist
+                        pieceYieldOffsets[id] = clampBoardYield(base, Vec3(off.x + pushDir.x * pushAmt, 0f, off.z + pushDir.z * pushAmt))
+                    }
+                }
+            }
+
+            if (castlingRookPos != null) {
+                for (id in ids) {
+                    val base = pieceStandingBases[id] ?: continue
+                    val off = pieceYieldOffsets[id] ?: Vec3(0f, 0f, 0f)
+                    val dx = (base.x + off.x) - castlingRookPos.x
+                    val dz = (base.z + off.z) - castlingRookPos.z
+                    val dist = sqrt(dx * dx + dz * dz)
+                    val minClear = 0.34f + pieceCollisionRadius(pieceStandingTypes[id] ?: PieceType.PAWN) + 0.06f
+                    if (dist < minClear && dist > 0.01f) {
+                        val pushAmt = minClear - dist
+                        pieceYieldOffsets[id] = clampBoardYield(base, Vec3(off.x + (dx / dist) * pushAmt, 0f, off.z + (dz / dist) * pushAmt))
+                    }
+                }
+            }
+
+            for (i in ids.indices) {
+                val idA = ids[i]
+                val baseA = pieceStandingBases[idA] ?: continue
+                var offA = pieceYieldOffsets[idA] ?: Vec3(0f, 0f, 0f)
+                val rA = pieceCollisionRadius(pieceStandingTypes[idA] ?: PieceType.PAWN)
+
+                for (j in i + 1 until ids.size) {
+                    val idB = ids[j]
+                    val baseB = pieceStandingBases[idB] ?: continue
+                    var offB = pieceYieldOffsets[idB] ?: Vec3(0f, 0f, 0f)
+                    val rB = pieceCollisionRadius(pieceStandingTypes[idB] ?: PieceType.PAWN)
+
+                    val dx = (baseB.x + offB.x) - (baseA.x + offA.x)
+                    val dz = (baseB.z + offB.z) - (baseA.z + offA.z)
+                    val dist = sqrt(dx * dx + dz * dz)
+                    val minDist = rA + rB + 0.04f
+
+                    if (dist < minDist && dist > 0.001f) {
+                        val overlap = minDist - dist
+                        val nx = dx / dist
+                        val nz = dz / dist
+                        // Yielding piece absorbs the correction toward open space rather than shoving stationary bystanders!
+                        val aMoving = offA.length() > 0.02f
+                        val bMoving = offB.length() > 0.02f
+                        val weightA = when {
+                            aMoving && !bMoving -> 0.85f
+                            !aMoving && bMoving -> 0.15f
+                            else -> 0.50f
+                        }
+                        val weightB = 1f - weightA
+
+                        offA = clampBoardYield(baseA, Vec3(offA.x - nx * overlap * weightA, 0f, offA.z - nz * overlap * weightA))
+                        offB = clampBoardYield(baseB, Vec3(offB.x + nx * overlap * weightB, 0f, offB.z + nz * overlap * weightB))
+                        pieceYieldOffsets[idA] = offA
+                        pieceYieldOffsets[idB] = offB
+                    }
+                }
+            }
+        }
+
+        // 5. Update velocity-driven live footwork from actual post-solver motion
+        for (id in activePieceIds) {
+            val prev = prevLiveOffsets[id] ?: Vec3(0f, 0f, 0f)
+            val now = pieceYieldOffsets[id] ?: Vec3(0f, 0f, 0f)
+            val stepDist = (now - prev).length()
+            val instantSpeed = stepDist / safeDt
+            val prevSpeed = pieceYieldSpeed[id] ?: 0f
+            val smoothedSpeed = Math3D.lerp(prevSpeed, instantSpeed, (safeDt * 12f).coerceIn(0.12f, 1f))
+            pieceYieldSpeed[id] = if (smoothedSpeed < 0.01f) 0f else smoothedSpeed
+
+            if (stepDist > 0.0005f) {
+                val curPhase = pieceYieldWalkPhase[id] ?: (id * 1.1f)
+                pieceYieldWalkPhase[id] = curPhase + stepDist * 19.5f
+            }
+        }
+    }
+
+    /**
+     * Evaluates 6 lateral & diagonal open-space directions away from the mover's lane,
+     * strongly preferring empty open squares (like stepping slightly forward off rank 2)
+     * so yielding pieces NEVER push into adjacent teammates!
+     */
+    private fun chooseClearYieldDirection(
+        selfId: Int,
+        basePos: Vec3,
+        fromW: Vec3,
+        toW: Vec3,
+        rawSegPush: Vec3,
+        segDist: Float
+    ): Vec3 {
+        val travel = (toW - fromW).let { v ->
+            val f = Vec3(v.x, 0f, v.z)
+            if (f.length() > 0.01f) f.normalized() else Vec3(0f, 0f, -1f)
+        }
+        val perpA = Vec3(-travel.z, 0f, travel.x)
+        val perpB = Vec3(travel.z, 0f, -travel.x)
+
+        // Pick which lateral side matches our side of the path (never cross over the mover's center line!)
+        val sideDir = if (segDist >= 0.08f) {
+            if (perpA.x * rawSegPush.x + perpA.z * rawSegPush.z >= 0f) perpA else perpB
+        } else {
+            perpA
+        }
+
+        val candidates = if (segDist >= 0.08f) {
+            listOf(
+                sideDir,
+                (sideDir + travel * 0.72f).normalized(),
+                (sideDir - travel * 0.72f).normalized(),
+                (sideDir + Vec3(0f, 0f, -0.75f)).normalized(),
+                (sideDir + Vec3(0f, 0f, 0.75f)).normalized()
+            )
+        } else {
+            listOf(
+                perpA,
+                perpB,
+                (perpA + travel * 0.72f).normalized(),
+                (perpB + travel * 0.72f).normalized(),
+                (perpA - travel * 0.72f).normalized(),
+                (perpB - travel * 0.72f).normalized()
+            )
+        }
+
+        var bestDir = sideDir
+        var bestScore = Float.MAX_VALUE
+        for (dir in candidates) {
+            val candPos = basePos + dir * 0.45f
+            val (candSegDist, _) = Math3D.distanceAndPushAwayFromSegmentXZ(candPos, fromW, toW)
+            var score = scoreYieldSpot(candPos, selfId)
+            // Must actually move FURTHER from the mover's lane!
+            if (candSegDist <= segDist + 0.14f) {
+                score += 6.0f
+            }
+            if (score < bestScore) {
+                bestScore = score
+                bestDir = dir
+            }
+        }
+        return bestDir
+    }
+
+    private fun scoreYieldSpot(candidatePos: Vec3, selfId: Int): Float {
+        var score = 0f
+        if (abs(candidatePos.x) > 3.95f) score += (abs(candidatePos.x) - 3.95f) * 3.0f
+        if (abs(candidatePos.z) > 3.95f) score += (abs(candidatePos.z) - 3.95f) * 3.0f
+        for ((otherId, otherBase) in pieceStandingBases) {
+            if (otherId == selfId) continue
+            val dx = candidatePos.x - otherBase.x
+            val dz = candidatePos.z - otherBase.z
+            val d = sqrt(dx * dx + dz * dz)
+            if (d < 0.92f) {
+                score += (0.92f - d) * 6.5f
+            }
+        }
+        return score
+    }
+
+    private fun clampBoardYield(basePos: Vec3, rawOffset: Vec3): Vec3 {
+        val len = rawOffset.length()
+        val capped = if (len > 0.75f) rawOffset * (0.75f / len) else rawOffset
+        val finalX = (basePos.x + capped.x).coerceIn(-4.20f, 4.20f) - basePos.x
+        val finalZ = (basePos.z + capped.z).coerceIn(-4.20f, 4.20f) - basePos.z
+        return Vec3(finalX, 0f, finalZ)
+    }
+
+    /**
      * Draws a brief luminous spark burst right between two dueling weapons at the moment of impact.
      */
     private fun drawCombatClashSparks(center: Vec3, impactT: Float) {
@@ -1251,7 +2284,8 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
     ) {
         val inKingCommand = anim != null && anim.hasKingCommand && elapsedMs < anim.bowStartMs
         val inBowPhase = anim != null && anim.hasBowPhase && elapsedMs >= anim.bowStartMs && elapsedMs < anim.walkStartMs
-        val inWalkPhase = anim != null && elapsedMs >= anim.walkStartMs && (!anim.isCaptureDuel || elapsedMs < anim.combatStartMs)
+        val inWalkPhase = anim != null && elapsedMs >= anim.walkStartMs && elapsedMs < anim.walkEndMs
+        val inSettlePhase = anim != null && !anim.isCaptureDuel && elapsedMs >= anim.walkEndMs
         val inCombatMode = anim != null && anim.isCaptureDuel && elapsedMs >= anim.combatStartMs && elapsedMs < anim.sidelineStartMs
         val inSidelinePhase = anim != null && anim.isCaptureDuel && elapsedMs >= anim.sidelineStartMs
 
@@ -1365,7 +2399,7 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
         } else null
 
         // Live flying world position of the defeated regular piece during Beat E2 (so its kingdom can watch it fly to the side!)
-        val flyingCapturedWorldPos: Vec3? = if (inSidelinePhase && anim != null && anim.capturedPiece != null && anim.capturedSquare != null && postT >= 0.38f) {
+        val flyingCapturedWorldPos: Vec3? = if (inSidelinePhase && anim.capturedPiece != null && anim.capturedSquare != null && postT >= 0.38f) {
             val capturedPiece = anim.capturedPiece
             val existingCount = if (capturedPiece.color == PieceColor.BLACK) snap.capturedByWhite.size else snap.capturedByBlack.size
             val sidelineSlot = capturedSlotWorldPos(capturedPiece.color, existingCount)
@@ -1374,12 +2408,88 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
             Math3D.lerpVec3(boardStart, sidelineSlot, arcT) + Vec3(0f, sin(arcT * PI.toFloat()) * 1.48f, 0f)
         } else null
 
+        // Real-time persistent crowd-yielding update: teammates smoothly step aside, ripple to make space,
+        // and walk back to their squares with real velocity-driven footwork!
+        updateRealTimePieceSpacing(
+            snap = snap,
+            anim = anim,
+            inBowPhase = inBowPhase,
+            inWalkPhase = inWalkPhase,
+            inCombatMode = inCombatMode,
+            inSidelinePhase = inSidelinePhase,
+            movingWorldPos = movingWorldPos,
+            animFromW = animFromW,
+            animToW = animToW,
+            castlingRookSquares = castlingRookSquares,
+            easedWalkT = easedWalkT,
+            dtSec = dtSec
+        )
+
+        val kingSqCeremony = openingPlacementOrder.last()
+        val kingOriginW = Math3D.boardToWorld(kingSqCeremony, y = 0.04f)
+        val ceremonyT = openingCeremonyElapsedSec
+
         for ((sq, piece) in snap.pieces) {
             if (anim != null && sq == anim.move.from) continue
 
+            // During the Chosen-Side Opening Ceremony (White or Black):
+            // Opponent's 16 pieces already stand as classic regular Staunton chess pieces;
+            // the floating hand places the chosen side's 16 pieces along the board (ending with the King close-up),
+            // and ALL pieces stay regular until the game is ready to begin (awakening wave reveals all 32 living entities!).
             var worldPos = Math3D.boardToWorld(sq, y = 0.04f)
             var scale = 1.0f
             var alpha = 1.0f
+            if (openingCeremonyActive && anim == null) {
+                val regularYaw = if (piece.color == PieceColor.BLACK) 180f else 0f
+                if (ceremonyT < CEREMONY_HAND_LIFT_END) {
+                    var justLandedGlow = 0f
+                    if (piece.color == openingCeremonyColor) {
+                        val orderIdx = openingPlacementOrder.indexOf(sq)
+                        if (orderIdx in 0..14) {
+                            val landTime = CEREMONY_APPROACH_END + orderIdx * CEREMONY_PIECE_STEP + CEREMONY_PIECE_STEP * 0.68f
+                            if (ceremonyT < landTime) continue
+                            justLandedGlow = (1f - ((ceremonyT - landTime) / 0.35f).coerceIn(0f, 1f)) * 0.48f
+                        } else if (sq == kingSqCeremony) {
+                            if (ceremonyT < CEREMONY_KING_PLACE_END) continue
+                            justLandedGlow = ((CEREMONY_HAND_LIFT_END - ceremonyT) / (CEREMONY_HAND_LIFT_END - CEREMONY_KING_PLACE_END)).coerceIn(0f, 1f) * 0.55f
+                        }
+                    }
+                    drawClassicRegularPiece(piece, worldPos, yawDeg = regularYaw, scale = 0.96f, alpha = 1f, glow = justLandedGlow)
+                    continue
+                } else {
+                    val waveRadius = (ceremonyT - CEREMONY_HAND_LIFT_END) * 8.6f
+                    val distFromKing = (worldPos - kingOriginW).length()
+                    val awakeT = ((waveRadius - distFromKing) / 1.75f).coerceIn(0f, 1f)
+                    if (awakeT <= 0.02f) {
+                        drawClassicRegularPiece(piece, worldPos, yawDeg = regularYaw, scale = 0.96f, alpha = 1f, glow = 0f)
+                        continue
+                    } else if (awakeT < 0.98f) {
+                        val shimmer = sin(awakeT * PI.toFloat()).coerceIn(0f, 1f)
+                        Matrix.setIdentityM(modelMatrix, 0)
+                        Matrix.translateM(modelMatrix, 0, worldPos.x, 0.06f + awakeT * 0.92f, worldPos.z)
+                        val ringR = 0.34f + 0.18f * shimmer
+                        Matrix.scaleM(modelMatrix, 0, ringR, 1f, ringR)
+                        drawMesh(discMesh, 1.0f, 0.88f, 0.44f, 0.72f * shimmer, emissive = 0.96f, shininess = 24f)
+
+                        val regularFade = (1f - awakeT * 1.45f).coerceIn(0f, 1f)
+                        if (regularFade > 0.02f) {
+                            drawClassicRegularPiece(
+                                piece = piece,
+                                worldPos = worldPos,
+                                yawDeg = regularYaw,
+                                scale = 0.96f * (0.72f + 0.28f * regularFade),
+                                alpha = regularFade,
+                                glow = 0.48f * shimmer
+                            )
+                        }
+                        val livingGrow = Math3D.smoothstep(((awakeT - 0.18f) / 0.82f).coerceIn(0f, 1f))
+                        if (livingGrow <= 0.02f) continue
+                        scale = 0.68f + 0.32f * livingGrow
+                        alpha = livingGrow
+                    }
+                }
+            }
+
             var leanRollDeg = 0f
             var leanPitchDeg = 0f
             var walkCycle = 0f
@@ -1391,9 +2501,10 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
             if (castlingRookSquares != null && sq == castlingRookSquares.first) {
                 val rFrom = Math3D.boardToWorld(castlingRookSquares.first, y = 0.04f)
                 val rTo = Math3D.boardToWorld(castlingRookSquares.second, y = 0.04f)
-                worldPos = Math3D.lerpVec3(rFrom, rTo, easedWalkT)
+                val backZ = if (piece.color == PieceColor.WHITE) 0.36f else -0.36f
+                worldPos = Math3D.lerpVec3(rFrom, rTo, easedWalkT) + Vec3(0f, 0f, sin(easedWalkT * PI.toFloat()) * backZ)
                 walkCycle = easedWalkT * 16f
-                walkIntensity = if (inWalkPhase) 1f else 0f
+                walkIntensity = if (inWalkPhase) (1f - Math3D.smoothstep(((walkT - 0.80f) / 0.20f).coerceIn(0f, 1f))) else 0f
             } else if (anim != null && anim.capturedSquare == sq) {
                 if (anim.isCaptureDuel && combatStandPos != null) {
                     val baseYaw = extraYawDeg
@@ -1496,26 +2607,32 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
                 extraYawDeg = Math3D.yawDegreesToward(worldPos, flyingCapturedWorldPos)
                 val skyFactor = ((flyingCapturedWorldPos.y - 0.04f) / 1.48f).coerceIn(0f, 1f)
                 leanPitchDeg = -11f * skyFactor
-            } else if (inWalkPhase && anim != null && movingWorldPos != null && animFromW != null && animToW != null) {
-                // Neighboring warriors step aside on the board ("give plads til hinanden") with animated stepping legs!
-                val (segDist, pushDir) = if (anim.piece.type == PieceType.KNIGHT) {
-                    val corner = computeKnightCorner(anim.move.from, anim.move.to)
-                    val leg1 = Math3D.distanceAndPushAwayFromSegmentXZ(worldPos, animFromW, corner)
-                    val leg2 = Math3D.distanceAndPushAwayFromSegmentXZ(worldPos, corner, animToW)
-                    if (leg1.first <= leg2.first) leg1 else leg2
-                } else {
-                    Math3D.distanceAndPushAwayFromSegmentXZ(worldPos, animFromW, animToW)
-                }
-                val liveDist = (Vec3(worldPos.x, 0f, worldPos.z) - Vec3(movingWorldPos.x, 0f, movingWorldPos.z)).length()
-                if (segDist < 1.55f && liveDist < 2.25f) {
-                    val proximity = ((1.55f - segDist) / 1.55f).coerceIn(0f, 1f)
-                    val timing = ((2.25f - liveDist) / 1.45f).coerceIn(0f, 1f)
-                    val sidestep = Math3D.smoothstep(proximity * timing) * 0.44f
-                    worldPos += Vec3(pushDir.x * sidestep, 0f, pushDir.z * sidestep)
-                    leanRollDeg = -pushDir.x * sidestep * 30f
-                    leanPitchDeg = pushDir.z * sidestep * 30f
-                    walkCycle = timeSec * 11f + piece.id
-                    walkIntensity = (sidestep / 0.44f).coerceIn(0f, 0.85f)
+            }
+
+            // Apply real-time persistent teammate sidestep offset & live footwork (even as pieces smoothly step back home!)
+            val isCastlingRook = castlingRookSquares != null && sq == castlingRookSquares.first
+            val isCapturedDefender = anim != null && anim.capturedSquare == sq
+            if (!isCastlingRook && !isCapturedDefender) {
+                val yieldOffset = pieceYieldOffsets[piece.id]
+                val yieldSpeed = pieceYieldSpeed[piece.id] ?: 0f
+                if (yieldOffset != null) {
+                    val yieldDist = yieldOffset.length()
+                    if (yieldDist > 0.004f) {
+                        worldPos += Vec3(yieldOffset.x, 0f, yieldOffset.z)
+                        // Subtle athletic lean in the stepping direction
+                        leanRollDeg += (-yieldOffset.x * 24f).coerceIn(-16f, 16f)
+                        leanPitchDeg += (yieldOffset.z * 20f).coerceIn(-14f, 14f)
+                    }
+                    if (yieldSpeed > 0.03f && !isWatchingEvent) {
+                        walkCycle = pieceYieldWalkPhase[piece.id] ?: (timeSec * 10f + piece.id)
+                        walkIntensity = (yieldSpeed * 0.92f).coerceIn(0f, 0.90f)
+                        // Politely angle body toward the passing teammate while stepping aside
+                        if (movingWorldPos != null && (inBowPhase || inWalkPhase)) {
+                            val facePasser = Math3D.yawDegreesToward(worldPos, movingWorldPos)
+                            val turnAmount = (yieldDist / 0.45f).coerceIn(0f, 0.65f)
+                            extraYawDeg = lerpAngleDeg(extraYawDeg, facePasser, turnAmount)
+                        }
+                    }
                 }
             }
 
@@ -1540,10 +2657,15 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
                 else -> 0f
             }
 
+            // Smooth persistent yaw per standing piece so no piece ever snaps facing after a move or combat!
+            val prevStandYaw = pieceRenderYaw[piece.id] ?: extraYawDeg
+            val smoothedStandYaw = lerpAngleDeg(prevStandYaw, extraYawDeg, (dtSec * 8.5f).coerceIn(0.08f, 1f))
+            pieceRenderYaw[piece.id] = smoothedStandYaw
+
             drawCharacterPiece(
                 piece = piece,
                 worldPos = worldPos,
-                yawDeg = extraYawDeg,
+                yawDeg = smoothedStandYaw,
                 leanPitchDeg = leanPitchDeg,
                 leanRollDeg = leanRollDeg,
                 scale = scale,
@@ -1559,7 +2681,7 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
             )
         }
 
-        // Draw the actively commanded / bowing / walking / fighting warrior firmly grounded on the chessboard!
+        // Draw the actively commanded / bowing / walking / settling / fighting warrior firmly grounded on the chessboard!
         if (anim != null && movingWorldPos != null) {
             val fromW = Math3D.boardToWorld(anim.move.from)
             val toW = Math3D.boardToWorld(anim.move.to)
@@ -1574,6 +2696,7 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
             val leanRoll: Float
             val attackSwing: Float
             val bowProgress: Float
+            var animScale = 1.03f
             var kingCmdPoint = 0f
 
             if (inKingCommand) {
@@ -1616,12 +2739,33 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
                 leanPitch = 0f
                 leanRoll = 0f
                 attackSwing = 0f
+            } else if (inSettlePhase) {
+                // Smooth arrival settle on the exact destination square: gently turns back to idle facing & eases scale (ZERO jumpcut!)
+                val settleT = ((elapsedMs - anim.walkEndMs).toFloat() / anim.settleDurationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                val smoothSettle = Math3D.smoothstep(settleT)
+                val walkEndYaw = computeWalkHeadingYaw(anim, 1f)
+                val restYaw = if (anim.piece.color == PieceColor.BLACK) 180f else 0f
+                yawDeg = lerpAngleDeg(walkEndYaw, restYaw, smoothSettle)
+                animScale = Math3D.lerp(1.03f, 1.0f, smoothSettle)
+                walkCycle = 0f
+                walkIntensity = 0f
+                leanPitch = 0f
+                leanRoll = 0f
+                attackSwing = 0f
+                bowProgress = 0f
+                kingCmdPoint = if (isWhiteKing || isBlackKing) 0.35f * (1f - smoothSettle) else 0f
             } else if (!anim.isCaptureDuel || elapsedMs < anim.combatStartMs) {
                 yawDeg = computeWalkHeadingYaw(anim, easedWalkT)
                 walkCycle = easedWalkT * (distSquares * 8.5f).coerceIn(10f, 28f)
-                walkIntensity = 1.0f
-                leanPitch = if (anim.piece.type == PieceType.KNIGHT) 2.5f else 5.0f
-                leanRoll = sin(walkCycle) * 3.8f
+                // Smoothly taper stride & lean down as the piece arrives on its destination square!
+                val arrivalDecel = if (!anim.isCaptureDuel) {
+                    1f - Math3D.smoothstep(((walkT - 0.80f) / 0.20f).coerceIn(0f, 1f))
+                } else {
+                    1f - Math3D.smoothstep(((walkT - 0.86f) / 0.14f).coerceIn(0f, 1f))
+                }
+                walkIntensity = arrivalDecel
+                leanPitch = (if (anim.piece.type == PieceType.KNIGHT) 2.5f else 5.0f) * arrivalDecel
+                leanRoll = sin(walkCycle) * 3.8f * arrivalDecel
                 attackSwing = 0f
                 bowProgress = 0f
                 kingCmdPoint = if (isWhiteKing || isBlackKing) 0.35f else 0f
@@ -1648,22 +2792,30 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
                     drawCombatClashSparks(clashPoint, sparkT)
                 }
             } else {
-                // Post-combat victory step onto the conquered square!
+                // Post-combat victory step onto the conquered square, followed by smooth settle!
                 val standPos = combatStandPos ?: fromW
-                yawDeg = if ((toW - standPos).length() > 0.05f) {
+                val stepYaw = if ((toW - standPos).length() > 0.05f) {
                     Math3D.yawDegreesToward(standPos, toW)
                 } else {
                     if (anim.piece.color == PieceColor.BLACK) 180f else 0f
                 }
+                val restYaw = if (anim.piece.color == PieceColor.BLACK) 180f else 0f
+                val settleTurn = Math3D.smoothstep(((postT - 0.62f) / 0.35f).coerceIn(0f, 1f))
+                yawDeg = lerpAngleDeg(stepYaw, restYaw, settleTurn)
+                animScale = Math3D.lerp(1.03f, 1.0f, settleTurn)
                 val stepProgress = ((postT - 0.18f) / 0.44f).coerceIn(0f, 1f)
                 val isStepping = postT in 0.18f..0.62f
+                val stepDecel = 1f - Math3D.smoothstep(((stepProgress - 0.75f) / 0.25f).coerceIn(0f, 1f))
                 walkCycle = stepProgress * 7.5f
-                walkIntensity = if (isStepping) 0.85f else 0f
-                leanPitch = if (isStepping) 4.0f else 0f
-                leanRoll = if (isStepping) sin(walkCycle) * 3.0f else 0f
+                walkIntensity = if (isStepping) 0.85f * stepDecel else 0f
+                leanPitch = if (isStepping) 4.0f * stepDecel else 0f
+                leanRoll = if (isStepping) sin(walkCycle) * 3.0f * stepDecel else 0f
                 attackSwing = 0f
                 bowProgress = 0f
             }
+
+            // Record exact yaw so standing handoff on frame N+1 is 100% seamless!
+            pieceRenderYaw[anim.piece.id] = yawDeg
 
             drawCharacterPiece(
                 piece = anim.piece,
@@ -1671,10 +2823,10 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
                 yawDeg = yawDeg,
                 leanPitchDeg = leanPitch,
                 leanRollDeg = leanRoll,
-                scale = 1.03f,
+                scale = animScale,
                 breathY = 1.0f,
                 alpha = 1.0f,
-                isHighlighted = true,
+                isHighlighted = !inSettlePhase,
                 walkCycle = walkCycle,
                 walkIntensity = walkIntensity,
                 attackSwing = attackSwing,
@@ -2555,8 +3707,279 @@ class Chess3DRenderer : GLSurfaceView.Renderer {
         return shader
     }
 
+    // === MATCH-START "THE GOD'S GREAT HUMAN HAND" OPENING CEREMONY ===
+
+    private fun drawOpeningGodHand(snap: Chess3DSnapshot, timeSec: Float) {
+        if (!openingCeremonyActive || snap.activeAnimation != null) return
+
+        val t = openingCeremonyElapsedSec
+        val sideSign = if (openingCeremonyColor == PieceColor.WHITE) 1f else -1f
+        val baseHandYaw = if (openingCeremonyColor == PieceColor.WHITE) -10f else 170f
+        val regularPieceYaw = if (openingCeremonyColor == PieceColor.BLACK) 180f else 0f
+        val kingSq = openingPlacementOrder.last()
+        val kingW = Math3D.boardToWorld(kingSq, y = 0.04f)
+
+        // Phase C (CEREMONY_HAND_LIFT_END..CEREMONY_TOTAL_SEC): Expanding golden awakening wave from the newly placed King!
+        if (t >= CEREMONY_HAND_LIFT_END) {
+            val waveElapsed = t - CEREMONY_HAND_LIFT_END
+            val waveR = waveElapsed * 8.6f
+            val waveFade = (1f - waveElapsed / (CEREMONY_TOTAL_SEC - CEREMONY_HAND_LIFT_END)).coerceIn(0f, 1f)
+            if (waveFade > 0.02f) {
+                Matrix.setIdentityM(modelMatrix, 0)
+                Matrix.translateM(modelMatrix, 0, kingW.x, 0.07f, kingW.z)
+                Matrix.scaleM(modelMatrix, 0, waveR.coerceAtLeast(0.2f), 1f, waveR.coerceAtLeast(0.2f))
+                drawMesh(discMesh, 1.0f, 0.88f, 0.42f, 0.18f * waveFade, emissive = 0.96f, shininess = 24f)
+            }
+            return
+        }
+
+        // Phase A (CEREMONY_APPROACH_END..CEREMONY_ROW_END): Close-up floating hand places the chosen side's first 15 pieces along the board!
+        if (t in (CEREMONY_APPROACH_END - 0.20f)..CEREMONY_ROW_END) {
+            val rawIdx = ((t - CEREMONY_APPROACH_END) / CEREMONY_PIECE_STEP).toInt().coerceIn(0, 14)
+            val localT = ((t - (CEREMONY_APPROACH_END + rawIdx * CEREMONY_PIECE_STEP)) / CEREMONY_PIECE_STEP).coerceIn(0f, 1f)
+            val sq = openingPlacementOrder[rawIdx]
+            val targetW = Math3D.boardToWorld(sq, y = 0.04f)
+            val piece = snap.pieces[sq]
+
+            val descendT = Math3D.easeInOutCubic((localT / 0.68f).coerceIn(0f, 1f))
+            val releaseT = Math3D.smoothstep(((localT - 0.66f) / 0.18f).coerceIn(0f, 1f))
+            val liftT = Math3D.easeInOutCubic(((localT - 0.72f) / 0.28f).coerceIn(0f, 1f))
+
+            val startPos = Vec3(targetW.x + 0.35f * sideSign, targetW.y + 1.85f, targetW.z + 0.28f * sideSign)
+            val piecePos = Math3D.lerpVec3(startPos, targetW, descendT)
+
+            // Draw the classic regular Staunton piece held between thumb & fingers until it touches down!
+            if (piece != null && localT < 0.68f) {
+                drawClassicRegularPiece(piece, piecePos, yawDeg = regularPieceYaw, scale = 0.96f, alpha = 1f, glow = 0.14f)
+            }
+
+            // Soft golden touch ring right as each piece lands on its square
+            if (localT >= 0.62f) {
+                val ringFade = (1f - (localT - 0.62f) / 0.38f).coerceIn(0f, 1f)
+                if (ringFade > 0.01f) {
+                    Matrix.setIdentityM(modelMatrix, 0)
+                    Matrix.translateM(modelMatrix, 0, targetW.x, 0.06f, targetW.z)
+                    val r = 0.34f + (1f - ringFade) * 0.42f
+                    Matrix.scaleM(modelMatrix, 0, r, 1f, r)
+                    drawMesh(discMesh, 1.0f, 0.90f, 0.48f, 0.46f * ringFade, emissive = 0.94f, shininess = 24f)
+                }
+            }
+
+            val handGripPos = Vec3(
+                x = piecePos.x + liftT * 0.22f * sideSign,
+                y = piecePos.y + 0.68f + liftT * 1.45f,
+                z = piecePos.z + liftT * 0.25f * sideSign
+            )
+            val entryFade = ((t - (CEREMONY_APPROACH_END - 0.20f)) / 0.22f).coerceIn(0f, 1f)
+            drawGiantGodHand(
+                gripWorldPos = handGripPos,
+                fingerOpen = releaseT,
+                handYawDeg = baseHandYaw + sin(timeSec * 2.2f) * 2.0f,
+                alpha = entryFade
+            )
+            return
+        }
+
+        // Phase B (CEREMONY_ROW_END..CEREMONY_HAND_LIFT_END): Signature HERO CLOSE-UP placing the chosen King (White e1 or Black e8)!
+        if (t in CEREMONY_ROW_END..CEREMONY_HAND_LIFT_END) {
+            val kingPiece = snap.pieces[kingSq]
+            val holdHoverY = 1.02f + sin(timeSec * 3.0f) * 0.032f
+            val enterT = Math3D.easeInOutCubic(((t - CEREMONY_ROW_END) / (CEREMONY_KING_ENTER_END - CEREMONY_ROW_END)).coerceIn(0f, 1f))
+            val placeT = Math3D.easeInOutCubic(((t - CEREMONY_KING_HOLD_END) / (CEREMONY_KING_PLACE_END - CEREMONY_KING_HOLD_END)).coerceIn(0f, 1f))
+            val releaseT = Math3D.smoothstep(((t - CEREMONY_KING_PLACE_END) / 0.24f).coerceIn(0f, 1f))
+            val liftT = Math3D.easeInOutCubic(((t - (CEREMONY_KING_PLACE_END + 0.12f)) / (CEREMONY_HAND_LIFT_END - (CEREMONY_KING_PLACE_END + 0.12f))).coerceIn(0f, 1f))
+
+            val startPos = Vec3(kingW.x + 0.55f * sideSign, kingW.y + 2.45f, kingW.z + 0.35f * sideSign)
+            val hoverKingPos = Vec3(kingW.x, kingW.y + holdHoverY, kingW.z)
+            val piecePos = if (t < CEREMONY_KING_HOLD_END) {
+                Math3D.lerpVec3(startPos, hoverKingPos, enterT)
+            } else {
+                Math3D.lerpVec3(hoverKingPos, kingW, placeT)
+            }
+
+            if (kingPiece != null && t < CEREMONY_KING_PLACE_END) {
+                val holdYaw = regularPieceYaw + sin((t - CEREMONY_ROW_END) * 2.0f) * 12f * (1f - placeT)
+                drawClassicRegularPiece(kingPiece, piecePos, yawDeg = holdYaw, scale = 0.98f, alpha = enterT, glow = 0.18f)
+            }
+
+            if (t >= CEREMONY_KING_PLACE_END - 0.08f) {
+                val touchFade = (1f - (t - (CEREMONY_KING_PLACE_END - 0.08f)) / 0.55f).coerceIn(0f, 1f)
+                if (touchFade > 0.01f) {
+                    Matrix.setIdentityM(modelMatrix, 0)
+                    Matrix.translateM(modelMatrix, 0, kingW.x, 0.06f, kingW.z)
+                    val r = 0.40f + (1f - touchFade) * 0.65f
+                    Matrix.scaleM(modelMatrix, 0, r, 1f, r)
+                    drawMesh(discMesh, 1.0f, 0.90f, 0.48f, 0.58f * touchFade, emissive = 0.95f, shininess = 24f)
+                }
+            }
+
+            val handGripPos = Vec3(
+                x = piecePos.x + liftT * 0.42f * sideSign,
+                y = piecePos.y + 0.72f + liftT * 3.80f,
+                z = piecePos.z + liftT * 0.55f * sideSign
+            )
+            val fadeOut = (1f - ((liftT - 0.62f) / 0.38f).coerceIn(0f, 1f))
+            drawGiantGodHand(
+                gripWorldPos = handGripPos,
+                fingerOpen = releaseT,
+                handYawDeg = baseHandYaw + sin(timeSec * 1.5f) * 2.5f,
+                alpha = fadeOut
+            )
+        }
+    }
+
+    /**
+     * Renders ONLY the sculpted giant articulated human hand ("the God") — clean floating hand
+     * ending smoothly at the wrist (no forearm or sleeve) — pinching & placing classic Staunton pieces.
+     */
+    private fun drawGiantGodHand(
+        gripWorldPos: Vec3,
+        fingerOpen: Float,
+        handYawDeg: Float,
+        alpha: Float
+    ) {
+        if (alpha <= 0.01f) return
+        val skin = ColorRgb(0.92f, 0.74f, 0.60f)
+        val skinShadow = ColorRgb(0.84f, 0.65f, 0.52f)
+        val nail = ColorRgb(0.98f, 0.89f, 0.83f)
+
+        Matrix.setIdentityM(pieceRootMat, 0)
+        Matrix.translateM(pieceRootMat, 0, gripWorldPos.x, gripWorldPos.y, gripWorldPos.z)
+        Matrix.rotateM(pieceRootMat, 0, handYawDeg, 0f, 1f, 0f)
+
+        val spread = fingerOpen.coerceIn(0f, 1f)
+
+        // 1. Thumb (left / -X side pinching the classic chess piece collar)
+        val thumbBase = Vec3(-0.34f, 0.84f, 0.36f)
+        val thumbMid = Vec3(-0.36f - spread * 0.14f, 0.38f + spread * 0.08f, 0.18f)
+        val thumbTip = Vec3(-0.18f - spread * 0.26f, 0.02f + spread * 0.14f, 0.02f)
+        drawHandFinger(thumbBase, thumbMid, thumbTip, radius = 0.125f, skin = skin, nail = nail, alpha = alpha)
+
+        // 2. Index Finger (right / +X side directly opposing the thumb to hold the piece!)
+        val indexBase = Vec3(0.28f, 1.02f, 0.12f)
+        val indexMid = Vec3(0.42f + spread * 0.14f, 0.46f + spread * 0.08f, 0.02f)
+        val indexTip = Vec3(0.18f + spread * 0.26f, 0.02f + spread * 0.14f, -0.02f)
+        drawHandFinger(indexBase, indexMid, indexTip, radius = 0.105f, skin = skin, nail = nail, alpha = alpha)
+
+        // 3. Middle Finger (supporting gracefully right beside the index finger)
+        val middleBase = Vec3(0.44f, 1.10f, 0.34f)
+        val middleMid = Vec3(0.54f + spread * 0.14f, 0.54f + spread * 0.08f, 0.24f)
+        val middleTip = Vec3(0.22f + spread * 0.26f, 0.12f + spread * 0.14f, 0.18f)
+        drawHandFinger(middleBase, middleMid, middleTip, radius = 0.105f, skin = skin, nail = nail, alpha = alpha)
+
+        // 4. Ring Finger (delicately curled inward like a real hand placing a chess piece)
+        val ringBase = Vec3(0.56f, 1.18f, 0.56f)
+        val ringMid = Vec3(0.62f + spread * 0.10f, 0.72f + spread * 0.06f, 0.56f)
+        val ringTip = Vec3(0.34f + spread * 0.18f, 0.52f + spread * 0.10f, 0.54f)
+        drawHandFinger(ringBase, ringMid, ringTip, radius = 0.096f, skin = skinShadow, nail = nail, alpha = alpha)
+
+        // 5. Pinky Finger (lightly poised outward/curled)
+        val pinkyBase = Vec3(0.66f, 1.24f, 0.76f)
+        val pinkyMid = Vec3(0.72f + spread * 0.08f, 0.86f + spread * 0.05f, 0.78f)
+        val pinkyTip = Vec3(0.48f + spread * 0.14f, 0.70f + spread * 0.08f, 0.76f)
+        drawHandFinger(pinkyBase, pinkyMid, pinkyTip, radius = 0.085f, skin = skinShadow, nail = nail, alpha = alpha)
+
+        // 6. Clean Sculpted Palm, Thumb Pad & Rounded Wrist Cap (ONLY the hand — no forearm or sleeve!)
+        val wristCap = Vec3(0.38f, 1.88f, 0.80f)
+        val palmCenter = Vec3(0.26f, 1.44f, 0.54f)
+        drawHandCapsule(Vec3(0.18f, 1.08f, 0.26f), wristCap, radius = 0.31f, color = skin, alpha = alpha)
+        drawHandCapsule(Vec3(0.46f, 1.20f, 0.62f), wristCap, radius = 0.27f, color = skin, alpha = alpha)
+        drawHandCapsule(thumbBase, palmCenter, radius = 0.25f, color = skinShadow, alpha = alpha)
+        drawHandCapsule(indexBase, pinkyBase, radius = 0.18f, color = skin, alpha = alpha)
+    }
+
+    private fun drawHandFinger(
+        base: Vec3,
+        mid: Vec3,
+        tip: Vec3,
+        radius: Float,
+        skin: ColorRgb,
+        nail: ColorRgb,
+        alpha: Float
+    ) {
+        drawHandCapsule(base, mid, radius = radius, color = skin, alpha = alpha)
+        drawHandCapsule(mid, tip, radius = radius * 0.88f, color = skin, alpha = alpha)
+        // Fingernail highlight on the outer pad of the fingertip
+        drawPart(
+            pieceRootMat,
+            sphereMesh,
+            tip.x, tip.y + radius * 0.22f, tip.z,
+            radius * 0.68f, radius * 0.45f, radius * 0.68f,
+            nail,
+            alpha,
+            emissive = 0.08f,
+            shininess = 46f
+        )
+    }
+
+    private fun drawHandCapsule(
+        a: Vec3,
+        b: Vec3,
+        radius: Float,
+        color: ColorRgb,
+        alpha: Float,
+        emissive: Float = 0.05f
+    ) {
+        val diff = b - a
+        val len = diff.length()
+        if (len < 0.001f) return
+        val dir = diff * (1f / len)
+        val mid = (a + b) * 0.5f
+
+        // Smooth rounded sphere joints at both ends
+        drawPart(pieceRootMat, sphereMesh, a.x, a.y, a.z, radius, radius, radius, color, alpha, emissive, 28f)
+        drawPart(pieceRootMat, sphereMesh, b.x, b.y, b.z, radius * 0.94f, radius * 0.94f, radius * 0.94f, color, alpha, emissive, 28f)
+
+        // Orient unit cylinder (+Y axis, height 1.0, radius 0.5) cleanly from point a to point b
+        Matrix.setIdentityM(partMat, 0)
+        Matrix.translateM(partMat, 0, mid.x, mid.y, mid.z)
+        val axisX = dir.z
+        val axisZ = -dir.x
+        val axisLen = sqrt(axisX * axisX + axisZ * axisZ)
+        val angleDeg = Math.toDegrees(acos(dir.y.coerceIn(-1f, 1f).toDouble())).toFloat()
+        if (axisLen > 0.0001f) {
+            Matrix.rotateM(partMat, 0, angleDeg, axisX / axisLen, 0f, axisZ / axisLen)
+        } else if (dir.y < 0f) {
+            Matrix.rotateM(partMat, 0, 180f, 1f, 0f, 0f)
+        }
+        Matrix.scaleM(partMat, 0, radius * 2f, len, radius * 2f)
+        Matrix.multiplyMM(childMat, 0, pieceRootMat, 0, partMat, 0)
+        drawMeshWithMatrix(cylinderMesh, childMat, color.r, color.g, color.b, alpha, emissive, 28f)
+    }
+
     companion object {
         private const val SIDELINE_SURFACE_Y = -0.04f
+
+        // Stationary straight-forward sky camera for the Home Screen (no rotation, tighter descent!)
+        private val HOME_SKY_EYE = Vec3(0f, 11.4f, 11.0f)
+        private val HOME_SKY_TARGET = Vec3(0f, 11.4f, -2.0f)
+
+        // Chosen-side placement order (pawns along front rank -> back rank -> King close-up finale!)
+        private val WHITE_OPENING_ORDER = listOf(
+            Square(6, 0), Square(6, 1), Square(6, 2), Square(6, 3),
+            Square(6, 4), Square(6, 5), Square(6, 6), Square(6, 7),
+            Square(7, 0), Square(7, 1), Square(7, 2), Square(7, 3),
+            Square(7, 5), Square(7, 6), Square(7, 7),
+            Square(7, 4) // White King Chess finale!
+        )
+
+        private val BLACK_OPENING_ORDER = listOf(
+            Square(1, 7), Square(1, 6), Square(1, 5), Square(1, 4),
+            Square(1, 3), Square(1, 2), Square(1, 1), Square(1, 0),
+            Square(0, 7), Square(0, 6), Square(0, 5), Square(0, 3),
+            Square(0, 2), Square(0, 1), Square(0, 0),
+            Square(0, 4) // Black King finale!
+        )
+
+        // Chosen-Side "God's Hand" Board Preparation Ceremony timeline (seconds)
+        private const val CEREMONY_APPROACH_END = 0.75f
+        private const val CEREMONY_PIECE_STEP = 0.44f
+        private const val CEREMONY_ROW_END = 7.35f       // 0.75 + 15 * 0.44
+        private const val CEREMONY_KING_ENTER_END = 7.90f
+        private const val CEREMONY_KING_HOLD_END = 8.65f
+        private const val CEREMONY_KING_PLACE_END = 9.35f
+        private const val CEREMONY_HAND_LIFT_END = 9.95f
+        private const val CEREMONY_TOTAL_SEC = 11.75f
 
         private const val SHOT_NONE = 0
         private const val SHOT_KING = 1
